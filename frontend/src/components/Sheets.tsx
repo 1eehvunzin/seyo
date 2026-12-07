@@ -489,7 +489,7 @@ function PersonRow({ p, label, right }: { p: Person; label: string; right: React
 
 /* ───────── account menu (avatar on Home) ───────── */
 
-export function AccountSheet({ visible, onClose, plus, onPlus, onLogout, name, onRename }: { visible: boolean; onClose: () => void; plus: boolean; onPlus: () => void; onLogout: () => void; name?: string; onRename?: () => void }) {
+export function AccountSheet({ visible, onClose, plus, onPlus, onLogout, name, onRename, accountId }: { visible: boolean; onClose: () => void; plus: boolean; onPlus: () => void; onLogout: () => void; name?: string; onRename?: () => void; /** shown small at the bottom (support, test accounts) */ accountId?: string }) {
   return (
     <Sheet visible={visible} onDismiss={onClose} width={380} label="내 계정">
       <View style={{ padding: 28, gap: 8 }}>
@@ -531,6 +531,11 @@ export function AccountSheet({ visible, onClose, plus, onPlus, onLogout, name, o
             계정 삭제
           </T>
         </Btn>
+        {!!accountId && (
+          <T s={11.5} c={C.faint} center selectable>
+            계정 번호 {accountId}
+          </T>
+        )}
       </View>
     </Sheet>
   );

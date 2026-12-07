@@ -269,12 +269,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       return m.plus;
     } catch {
       // only accounts on the server's test list (TEST_PLUS_USERS) can, until payments are in
-      notice('구독은 곧 열려요', `결제가 준비되는 대로 알려 드릴게요.${me ? `
-
-(테스트 계정 등록용 번호: ${me.id})` : ''}`);
+      // only the team's test accounts can until payments are in (their number is in 내 계정)
+      notice('구독은 곧 열려요', '결제가 준비되는 대로 알려 드릴게요. 다음 달 1일에 무료 횟수가 다시 채워져요.');
       return false;
     }
-  }, [me]);
+  }, []);
 
   const joinInvite = useCallback(async (t: string) => {
     const sp = await api.join(t);

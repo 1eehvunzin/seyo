@@ -6,7 +6,7 @@ import { PaywallSheet } from '@/components/Sheets';
 import { Btn, Icon, IconButton, noOutline, Screen, T, useLayout } from '@/components/ui';
 import { WidgetView } from '@/components/WidgetView';
 import { confirmAction } from '@/lib/confirm';
-import { ApiError } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import { followUpWithAi, planFromPrompt, TEMPLATES } from '@/lib/generate';
 import { appPage, Live, liveLabel, repairApp, runApp } from '@/lib/vibecode';
 import { LiveApp } from '@/components/SheetStack';
@@ -42,6 +42,18 @@ export default function Generate() {
   const [device, setDevice] = useState<SheetKind>('portrait');
   const [optIdx, setOptIdx] = useState(0);
   const [payOpen, setPayOpen] = useState(false);
+  /** AI uses left this month (null until known): checked before sending, so nothing is spent on a page that can't be kept */
+  const [left, setLeft] = useState<number | null>(null);
+  useEffect(() => {
+    api
+      .usage()
+      .then((u) => setLeft(u.left))
+      .catch(() => {});
+  }, [plus]);
+  const ownPages = pages.filter((p) => p.owner === null).length;
+  /** the free plan's page slots are full: a new page couldn't be saved */
+  const pagesFull = !plus && ownPages >= FREE_PAGES;
+  const outOfAi = left !== null && left <= 0;
   /** waiting for the model (first page or a follow-up) */
   const [thinking, setThinking] = useState(false);
   /** 바이브 코딩 progress: the code so far while the AI writes it */
@@ -74,9 +86,14 @@ export default function Generate() {
 
   const say = (role: Msg['role'], t: string) => setMsgs((m) => [...m, { id: seq.current++, role, text: t }]);
 
-  const outOfTries = (e: unknown) => {
+  const outOfTries = (e: unknown, typed?: string) => {
     if (!(e instanceof ApiError && e.status === 402)) return false;
-    say('seyo', e.message);
+    setLeft(0);
+    // give the words back so nothing typed is lost
+    if (typed) {
+      setMsgs((m) => m.slice(0, -1));
+      setText(typed);
+    } else say('seyo', e.message);
     if (!plus) setPayOpen(true);
     return true;
   };
@@ -84,6 +101,10 @@ export default function Generate() {
   /** Templates are fixed shapes: built locally, no AI try used. */
   const pick = (prompt: string) => {
     if (page || thinking) return;
+    if (pagesFull) {
+      setPayOpen(true);
+      return;
+    }
     say('me', prompt);
     const plan = planFromPrompt(prompt);
     setPage(plan.page);
@@ -114,6 +135,11 @@ export default function Generate() {
   const send = async (raw = text) => {
     const t = raw.trim();
     if (!t || building || thinking) return;
+    // check the limits before the AI runs (the words stay in the input)
+    if ((!page && pagesFull) || (outOfAi && !plus)) {
+      setPayOpen(true);
+      return;
+    }
     const imgs = photos;
     setText('');
     setPhotos([]);
@@ -126,6 +152,7 @@ export default function Generate() {
       if (!page || page.main.kind === 'app') {
         const html = page?.main.kind === 'app' ? page.main.html : null;
         const r = await runApp(t, html, setLive, page?.name, undefined, undefined, imgs, page?.device ?? device);
+        if (r.left !== null) setLeft(r.left);
         if (!r.html) {
           say('seyo', r.summary);
           return;
@@ -147,7 +174,7 @@ export default function Generate() {
       setProgress((p) => p + 1);
       setFollowUps((f) => f.filter((x) => x !== t));
     } catch (e) {
-      if (outOfTries(e)) return;
+      if (outOfTries(e, t)) return;
       if (!page) {
         // no server: the local builder still makes a page from the fixed blocks
         const plan = planFromPrompt(t);
@@ -192,7 +219,6 @@ export default function Generate() {
   const bodyVisible = page && (page.main.kind === 'wrong' || reached.has('body') || reached.has('top') || doing === 'body');
   const widgetVisible = reached.has('widget') || doing === 'widget';
 
-  const ownPages = pages.filter((p) => p.owner === null).length;
   const save = () => {
     if (!page || !widget) return;
     if (!plus && ownPages >= FREE_PAGES) {
@@ -229,6 +255,16 @@ export default function Generate() {
                     어떤 페이지가 필요해요?{'\n'}말하는 대로 만들어 드릴게요.
                   </T>
                   <RefHint size={13.5} />
+                  {(pagesFull || outOfAi) && (
+                    <View style={{ padding: 14, borderRadius: 14, backgroundColor: C.fill, gap: 4 }}>
+                      <T s={13.5} w={600}>
+                        {pagesFull ? `무료로 만들 수 있는 페이지 ${FREE_PAGES}개를 다 만들었어요` : '이번 달 무료 AI를 다 썼어요'}
+                      </T>
+                      <T s={13} c={C.sub} lh={1.5}>
+                        {pagesFull ? 'seyo plus면 개수 제한 없이 만들 수 있어요. 안 쓰는 페이지를 지우면 다시 만들 수 있어요.' : '다음 달 1일에 다시 채워져요. 템플릿에서 고르면 AI 없이 바로 만들어져요.'}
+                      </T>
+                    </View>
+                  )}
                 </View>
               )}
 

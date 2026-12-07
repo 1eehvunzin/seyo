@@ -1,0 +1,33 @@
+{
+  "cli": {
+    "version": ">= 16.0.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api-production-3eebbba7.up.railway.app",
+        "EXPO_PUBLIC_WEB_URL": "https://app.sayitseyo.kr"
+      }
+    },
+    "preview": {
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api-production-3eebbba7.up.railway.app",
+        "EXPO_PUBLIC_WEB_URL": "https://app.sayitseyo.kr"
+      }
+    },
+    "production": {
+      "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://api-production-3eebbba7.up.railway.app",
+        "EXPO_PUBLIC_WEB_URL": "https://app.sayitseyo.kr"
+      }
+    }
+  },
+  "submit": {
+    "production": {}
+  }
+}

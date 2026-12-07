@@ -173,6 +173,7 @@ export default function Home() {
         visible={accountOpen}
         plus={plus}
         name={me?.named ? me.name : undefined}
+        accountId={me?.id}
         onRename={() => {
           setAccountOpen(false);
           setTimeout(() => setRenameOpen(true), 350);

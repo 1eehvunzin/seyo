@@ -46,7 +46,7 @@ export default function PageScreen() {
   const ed = usePageEditor(stored ?? null, ({ members: _m, inviteToken: _t, owner: _o, ...rest }) => patchPage(rest.id, rest));
   const [editing, setEditing] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
-  /** out of this month's AI uses (free plan): the paywall opens once, then the bar says when it refills */
+  /** out of this month's AI uses: tapping 수정 opens the paywall (or log in) once; the bar then says when it refills */
   const [payClosed, setPayClosed] = useState(false);
   const [text, setText] = useState('');
   /** photos attached to the next request */
@@ -144,6 +144,8 @@ export default function PageScreen() {
                     accessibilityState={{ selected: editing }}
                     onPress={() => {
                       inkTool('off');
+                      // out of AI uses: the sheet (log in / plus) opens when 수정 is tapped, not when the page opens
+                      setPayClosed(false);
                       setEditing((e) => !e);
                     }}
                     style={{ height: 36, paddingHorizontal: 14, borderRadius: 18, backgroundColor: editing ? C.ink : C.fill, flexDirection: 'row', alignItems: 'center', gap: 6 }}
@@ -219,7 +221,7 @@ export default function PageScreen() {
         />
       )}
       <LoginSheet
-        visible={guest && ed.limited && !payClosed}
+        visible={editing && guest && ed.limited && !payClosed}
         onDismiss={() => setPayClosed(true)}
         title="로그인하면 무료로 계속 바꿀 수 있어요"
         sub="이 기기에서 만든 페이지는 계정으로 그대로 옮겨져요."
@@ -229,7 +231,7 @@ export default function PageScreen() {
         }}
       />
       <PaywallSheet
-        visible={loggedIn && ed.limited && !plus && !payClosed}
+        visible={editing && loggedIn && ed.limited && !plus && !payClosed}
         onClose={() => setPayClosed(true)}
         onSubscribe={async () => {
           setPayClosed(true);

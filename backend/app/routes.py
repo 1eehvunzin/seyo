@@ -347,7 +347,7 @@ def _count_edit(db: Session, user: User) -> int:
     """Counts one AI use (generate or edit) and returns how many are left this month."""
     limit, used = _user_limit(user), _month_used(db, user)
     if used >= limit:
-        msg = "이번 달 쓸 수 있는 만큼 다 썼어요. 다음 달 1일에 다시 채워져요" if user.is_plus() else "이번 달 무료로 고칠 수 있는 만큼 다 썼어요"
+        msg = "이번 달 쓸 수 있는 만큼 다 썼어요. 다음 달 1일에 다시 채워져요" if user.is_plus() else f"이번 달 무료 AI {limit}번을 다 썼어요. 다음 달 1일에 다시 채워져요"
         raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, msg)
     row = db.get(AiUsage, (user.id, _kst_day()))
     if row is None:

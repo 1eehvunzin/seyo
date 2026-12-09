@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { notice } from '@/lib/confirm';
+import { startPush } from './lib/push';
 import { api, ApiError, Me, ServerPage } from './lib/api';
 import { Answers, Page } from './lib/page';
 import { loadToken, saveToken } from './lib/session';
@@ -38,6 +39,7 @@ type Store = {
   me: Me | null;
   /** change the nickname (server first, then here) */
   setName: (name: string) => Promise<void>;
+  updateProfile: (p: { name?: string; face?: string; bg?: string; bio?: string; handle?: string; photo?: string }) => Promise<void>;
   /** 만 14세 이상 + 약관 동의: once per account, right after the first login */
   agree: () => Promise<void>;
   /** the soft paywall was shown once after onboarding: don't show it on its own again */
@@ -248,6 +250,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [draft],
   );
 
+  const updateProfile = useCallback(async (p: { name?: string; face?: string; bg?: string; bio?: string; handle?: string; photo?: string }) => {
+    setMe(await api.updateProfile(p));
+  }, []);
   const setName = useCallback(async (name: string) => {
     setMe(await api.setName(name));
   }, []);
@@ -293,6 +298,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       })
       .catch(() => {});
   }, []);
+
+  // signed in (now or from a saved session): this device can get push notifications
+  useEffect(() => {
+    if (me?.id) startPush();
+  }, [me?.id]);
 
   const login = useCallback(
     (_provider: 'apple' | 'kakao', opts?: { draft?: Page | null }) => {
@@ -359,6 +369,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       enterGuest,
       me,
       setName,
+      updateProfile,
       agree,
       markPaywallSeen,
       login,
@@ -370,7 +381,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       joinInvite,
       refreshPage,
     }),
-    [answers, setAnswers, draft, pages, savePage, patchPage, removePage, ready, loggedIn, guest, enterGuest, me, setName, agree, markPaywallSeen, login, logout, subscribe, pendingInvite, joinInvite, refreshPage],
+    [answers, setAnswers, draft, pages, savePage, patchPage, removePage, ready, loggedIn, guest, enterGuest, me, setName, updateProfile, agree, markPaywallSeen, login, logout, subscribe, pendingInvite, joinInvite, refreshPage],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

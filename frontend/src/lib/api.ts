@@ -14,6 +14,7 @@ const WEB = process.env.EXPO_PUBLIC_WEB_URL || 'https://app.sayitseyo.kr';
 
 export type Me = Person & { named: boolean; plus: boolean; plusUntil: string | null; paywallSeen: boolean; agreed: boolean };
 export type ServerPage = Page & { version: number };
+export type MarketItem = { id: string; name: string; html: string; device?: Device; owner: Person; copies: number; desc?: string };
 
 export class ApiError extends Error {
   constructor(
@@ -43,10 +44,19 @@ export function deviceId(): string {
   return installId;
 }
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+/** 주문 제작 progress: sent (접수, 취소 가능) → seen (세요가 확인) → making → ready | canceled */
+/** 마켓 별점: average, how many, per star (1→5), and mine (0 = none) */
+export type Ratings = { avg: number; count: number; counts: number[]; mine: number };
+
+/** 피그마식 버블 댓글: a pin (parentId null) at x/y (0–1 of the page) and its replies */
+export type PageComment = { id: string; parentId: string | null; x: number; y: number; text: string; resolved: boolean; author: Person; createdAt: string | null };
+
+export type OrderStatus = { id: string; title: string; markdown: string; status: 'sent' | 'seen' | 'making' | 'ready' | 'canceled'; note: string; tool?: string | null; taken?: boolean; createdAt?: string | null };
+
+async function call<T>(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     method,
-    headers: { 'Content-Type': 'application/json', 'X-Device-Id': deviceId(), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    headers: { 'Content-Type': 'application/json', 'X-Device-Id': deviceId(), ...(token ? { Authorization: `Bearer ${token}` } : {}), ...extra },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (res.status === 204) return undefined as T;
@@ -55,6 +65,9 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
   if (!res.ok) throw new ApiError(res.status, typeof data.detail === 'string' ? data.detail : '잠시 후 다시 해 주세요');
   return data as T;
 }
+
+/** code.MAX_HTML on the server: the longest page the AI can edit */
+export const MAX_APP_HTML = 120_000;
 
 /** 바이브 코딩 stream events (backend/app/code.py). */
 export type AppEvent =
@@ -71,6 +84,9 @@ export type AppEvent =
  * resolves after the last one. Throws ApiError (402 = out of tries) before the stream starts.
  */
 async function appStream(body: { prompt: string; html?: string | null; name?: string; error?: string; page?: Page; images?: string[]; device?: Device }, on: (e: AppEvent) => void): Promise<void> {
+  // the server's limits (AppIn in backend/app/routes.py): trim what can be trimmed, say so for the rest
+  if (body.html && body.html.length > MAX_APP_HTML) throw new ApiError(413, '이 도구는 너무 길어서 말로 고칠 수 없어요. 더 짧은 HTML로 가져와 주세요');
+  body = { ...body, prompt: body.prompt.slice(0, 1000), name: body.name?.slice(0, 40), error: body.error?.slice(0, 300), images: body.images?.slice(0, 3) };
   const res = await streamFetch(`${BASE}/ai/app`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Device-Id': deviceId(), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
@@ -113,12 +129,17 @@ export const api = {
   setToken: (t: string | null) => (token = t),
   hasToken: () => !!token,
   loginApple: (identityToken: string, name?: string, nonce?: string) => call<Session>('POST', '/auth/apple', { identity_token: identityToken, name, nonce }).then(keep),
+  /** local only (see mockLogin): the dev account, since Apple/Kakao can't redirect back to localhost */
+  loginDev: (sub: string, name: string) => call<Session>('POST', '/auth/dev', { sub, name }).then(keep),
   loginKakao: (accessToken: string) => call<Session>('POST', '/auth/kakao', { access_token: accessToken }).then(keep),
   /** web: the code Kakao sent back to /auth/kakao */
   loginKakaoCode: (code: string, redirectUri: string) => call<Session>('POST', '/auth/kakao/code', { code, redirect_uri: redirectUri }).then(keep),
   me: () => call<Me>('GET', '/me'),
   /** nickname shown to people on shared pages */
   setName: (name: string) => call<Me>('PATCH', '/me', { name }),
+  /** 프로필: name, face (one emoji/letter, '' = name's first letter), bg (palette), bio */
+  handleFree: (h: string) => call<{ ok: boolean; reason: string }>('GET', `/handles/${encodeURIComponent(h)}`),
+  updateProfile: (p: { name?: string; face?: string; bg?: string; bio?: string; handle?: string; photo?: string }) => call<Me>('PATCH', '/me', p),
   /** 만 14세 이상 + 약관 동의 (once per account) */
   agree: () => call<Me>('PATCH', '/me', { agreed: true }),
   paywallSeen: () => call<Me>('POST', '/me/paywall-seen'),
@@ -136,6 +157,12 @@ export const api = {
   leave: (id: string) => call<void>('POST', `/pages/${id}/leave`),
   invite: (t: string) => call<{ pageName: string; owner: Person; memberCount: number }>('GET', `/invites/${t}`),
   join: (t: string) => call<ServerPage>('POST', `/invites/${t}/join`),
+  /** 담기 링크: a published code app (name + HTML only, no data). Works without login. */
+  copy: (id: string) => call<{ name: string; html: string; device?: Device; owner: Person; desc?: string; copies?: number }>('GET', `/copies/${id}`),
+  /** someone put the tool in their pages (마켓의 담은 사람 수) */
+  taken: (id: string) => call<void>('POST', `/copies/${id}/taken`),
+  /** seyo 마켓: tools people put up, most taken first. Works without login. */
+  market: (q = '') => call<MarketItem[]>('GET', `/market${q ? `?q=${encodeURIComponent(q)}` : ''}`),
 
   /** 말로 새 페이지 (login required). The page comes back without sharing fields; 402 = out of tries. */
   generate: (prompt: string) => call<{ page: Omit<Page, 'owner' | 'members' | 'inviteToken' | 'createdAt' | 'updatedAt'>; steps: { key: string; text: string }[]; followUps: string[]; source: string; left: number }>('POST', '/ai/generate', { prompt }),
@@ -153,4 +180,23 @@ export const api = {
   registerPush: (expoPushToken: string) => call<void>('POST', '/devices', { expo_push_token: expoPushToken }),
   /** the invite link opens the web app's /join/<token> (works without the app installed) */
   inviteUrl: (t: string) => `${WEB}/join/${t}`,
+  /** 담기 링크: anyone who opens it gets their own blank copy of the app */
+  /** 후기 (실험실) or 세요에게 말하세요 (주문 제작 request to the team) */
+  feedback: (text: string, topic: 'edit' | 'request' | 'order', context: Record<string, string> = {}) => call<{ ok: boolean }>('POST', '/feedback', { text, topic, context }),
+  /** 세요에게 말하세요: one interview turn, then the finished 주문서 */
+  orderChat: (messages: { role: 'user' | 'assistant'; text: string; images: string[] }[]) => call<{ reply: string; done: boolean; title: string; markdown: string }>('POST', '/order/chat', { messages }),
+  sendOrder: (o: { title: string; markdown: string; contact: string; images: string[] }) => call<{ ok: boolean; id: string; key: string }>('POST', '/orders', o),
+  order: (id: string, key: string) => call<OrderStatus>('GET', `/orders/${id}`, undefined, { 'X-Order-Key': key }),
+  orderTaken: (id: string, key: string) => call<OrderStatus>('POST', `/orders/${id}/taken`, undefined, { 'X-Order-Key': key }),
+  cancelOrder: (id: string, key: string) => call<OrderStatus>('POST', `/orders/${id}/cancel`, undefined, { 'X-Order-Key': key }),
+  ratings: (id: string) => call<Ratings>('GET', `/market/${id}/ratings`),
+  rate: (id: string, stars: number) => call<Ratings>('PUT', `/market/${id}/rating`, { stars }),
+  maker: (userId: string) => call<{ maker: Person; tools: MarketItem[]; followers: number; followingCount: number; taken: number; following: boolean; me: boolean }>('GET', `/makers/${userId}`),
+  people: (userId: string, kind: 'followers' | 'following') => call<Person[]>('GET', `/makers/${userId}/people?kind=${kind}`),
+  follow: (userId: string, on: boolean) => call<{ following: boolean; followers: number }>(on ? 'POST' : 'DELETE', `/makers/${userId}/follow`),
+  comments: (pageId: string) => call<PageComment[]>('GET', `/pages/${pageId}/comments`),
+  addComment: (pageId: string, c: { text: string; x?: number; y?: number; parentId?: string }) => call<PageComment>('POST', `/pages/${pageId}/comments`, c),
+  patchComment: (id: string, c: { resolved?: boolean; text?: string }) => call<PageComment>('PATCH', `/comments/${id}`, c),
+  deleteComment: (id: string) => call<void>('DELETE', `/comments/${id}`),
+  copyUrl: (id: string) => `${WEB}/get/${id}`,
 };

@@ -61,9 +61,10 @@ export type Side = 'timetable' | 'week' | null;
  * values are read live from the page (see lib/widget.ts).
  */
 export type WidgetTpl = 'bigNumber' | 'shortList' | 'dots' | 'nextItem' | 'fallback';
-export type Widget = { size: 'small' | 'large'; templates: WidgetTpl[] };
+/** on the home screen: an app icon (1×1), a small widget (2×2) or a large widget (4×2) */
+export type Widget = { size: 'icon' | 'small' | 'large'; templates: WidgetTpl[] };
 
-export type Person = { id: string; name: string; initial: string; bg: string };
+export type Person = { id: string; name: string; initial: string; bg: string; bio?: string; handle?: string; photo?: string };
 
 /**
  * What a page is laid out for. New pages are an A4 sheet (세로 / 가로) of fixed size, shown scaled
@@ -82,6 +83,12 @@ export type Page = {
   /** an A4 sheet (세로/가로); older pages: made for a phone or an iPad, or none (treated as iPad) */
   device?: Device;
   widget: Widget;
+  /** 소개 written when putting the tool up (shown on its 마켓 page) */
+  desc?: string;
+  /** taken from the 마켓: the published tool's id (shows 열기 instead of 받기) */
+  from?: string;
+  /** which home screen (page) it sits on; unset = wherever there is room */
+  screen?: number;
   /** null = I made it (방장). Otherwise I was invited (멤버). */
   owner: Person | null;
   /** people I share this page with (owner view) */
@@ -99,6 +106,12 @@ export type Page = {
   big: boolean;
   dimDone: boolean;
   createdAt: number;
+  /** 담기 링크 is on: anyone with /get/<id> can take a blank copy of this code app */
+  published?: boolean;
+  /** passed 마켓 심사 (set by seyo, read-only here) */
+  approved?: boolean;
+  /** 마켓: how many people took a copy (the server counts it) */
+  copies?: number;
 };
 
 export type Change = 'theme' | 'big' | 'memo' | 'dim' | 'side' | 'name' | 'main';
@@ -471,5 +484,4 @@ export function applyCommand(page: Page, raw: string): CommandResult {
   return { page: null, message: '인터넷에 연결되면 말한 대로 바꿀 수 있어요' };
 }
 
-/* ───────── sample data so Home matches the design (오답노트, 시간표, 초대받은 영단어 챌린지) ───────── */
 

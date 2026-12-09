@@ -1,14 +1,18 @@
-import { View } from 'react-native';
+import { Image, View } from 'react-native';
 import { Person } from '@/lib/page';
 import { C } from '@/theme';
 import { T } from './ui';
 
 export function Face({ p, size = 22, ring = C.white }: { p: Person; size?: number; ring?: string }) {
   return (
-    <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: p.bg, borderWidth: 2, borderColor: ring, alignItems: 'center', justifyContent: 'center' }}>
-      <T s={size * 0.45} allowFontScaling={false}>
-        {p.initial}
-      </T>
+    <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: p.bg, borderWidth: 2, borderColor: ring, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}>
+      {p.photo ? (
+        <Image source={{ uri: p.photo }} style={{ width: size - 4, height: size - 4, borderRadius: (size - 4) / 2 }} />
+      ) : (
+        <T s={size * 0.45} allowFontScaling={false}>
+          {p.initial}
+        </T>
+      )}
     </View>
   );
 }

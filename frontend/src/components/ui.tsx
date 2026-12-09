@@ -14,7 +14,7 @@ import {
   ViewStyle,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import Svg, { Circle, Defs, LinearGradient, Path, Rect, Stop } from 'react-native-svg';
+import Svg, { Circle, Defs, LinearGradient, Path, RadialGradient, Rect, Stop } from 'react-native-svg';
 import { BRAND_GRADIENT, C, F, STAR, Weight } from '@/theme';
 
 /* ───────── layout ───────── */
@@ -30,6 +30,8 @@ export function useLayout() {
     height,
     landscape,
     compact,
+    /** phones (portrait): stacked layouts, smaller titles */
+    phone: width < 600,
     /** onboarding gutter: 96 at 1194 wide */
     gutter: clamp(width * 0.08, 32, 120),
     /** app screens gutter: 48 at 1194 wide */
@@ -91,6 +93,31 @@ export function Wordmark({ height, color = C.ink }: { height: number; color?: st
   );
 }
 
+/**
+ * App canvas (레퍼런스 8·9·10 mood): cool light gray with two blurred glows — seyo's sky blue up
+ * left, a faint pink low right. Sits behind floating white cards.
+ */
+export function SoftBg() {
+  return (
+    <View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: C.canvas }]}>
+      <Svg width="100%" height="100%" preserveAspectRatio="none">
+        <Defs>
+          <RadialGradient id="glow-a" cx="22%" cy="18%" rx="48%" ry="58%">
+            <Stop offset="0" stopColor="#D6E4FA" stopOpacity="0.95" />
+            <Stop offset="1" stopColor="#D6E4FA" stopOpacity="0" />
+          </RadialGradient>
+          <RadialGradient id="glow-b" cx="84%" cy="86%" rx="46%" ry="52%">
+            <Stop offset="0" stopColor="#F6DCE6" stopOpacity="0.8" />
+            <Stop offset="1" stopColor="#F6DCE6" stopOpacity="0" />
+          </RadialGradient>
+        </Defs>
+        <Rect x="0" y="0" width="100%" height="100%" fill="url(#glow-a)" />
+        <Rect x="0" y="0" width="100%" height="100%" fill="url(#glow-b)" />
+      </Svg>
+    </View>
+  );
+}
+
 /** Landing cover background: baby blue → baby pink, left to right. */
 export function BrandBg({ style }: { style?: StyleProp<ViewStyle> }) {
   return (
@@ -108,13 +135,14 @@ export function BrandBg({ style }: { style?: StyleProp<ViewStyle> }) {
   );
 }
 
-type IconName = 'back' | 'check' | 'plus' | 'close' | 'pencil' | 'send' | 'camera' | 'play' | 'pause' | 'reset' | 'bell' | 'share' | 'image' | 'external' | 'pen' | 'highlighter' | 'eraser' | 'lasso' | 'undo';
+type IconName = 'back' | 'check' | 'plus' | 'close' | 'pencil' | 'send' | 'camera' | 'play' | 'pause' | 'reset' | 'bell' | 'share' | 'image' | 'external' | 'pen' | 'highlighter' | 'eraser' | 'lasso' | 'undo' | 'bubble';
 
 export function Icon({ name, size = 22, color = C.ink, stroke = 1.6 }: { name: IconName; size?: number; color?: string; stroke?: number }) {
   const p = { fill: 'none', stroke: color, strokeWidth: stroke, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
   return (
     <Svg width={size} height={size} viewBox="0 0 24 24">
       {name === 'back' && <Path d="M15 5l-7 7 7 7" {...p} />}
+      {name === 'bubble' && <Path d="M12 4a8 8 0 0 1 0 16H4v-8a8 8 0 0 1 8-8z" {...p} />}
       {name === 'check' && <Path d="M5 12l5 5 9-10" {...p} />}
       {name === 'plus' && <Path d="M12 5v14M5 12h14" {...p} />}
       {name === 'close' && <Path d="M6 6l12 12M18 6L6 18" {...p} />}

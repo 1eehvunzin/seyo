@@ -43,7 +43,10 @@ export async function runApp(prompt: string, html: string | null, onLive: (l: Li
   });
   if (error) throw new Error(error);
   if (!result) throw new Error('잠시 문제가 생겼어요. 다시 말해 볼래요?');
-  return result;
+  const done = result as AppResult;
+  // an imported / 받은 tool stays one after a 말로 고치기 (keeps its CDN policy, no seyo kit)
+  if (html?.trim().startsWith(IMPORT_MARK) && done.html) done.html = withImportMark(done.html);
+  return done;
 }
 
 function progressOf(text: string, full: boolean, editing: boolean): Live {
@@ -87,6 +90,30 @@ export function appPage(html: string, prompt: string, device?: Device): Page {
     inviteToken: newToken(),
     widget: { size: 'small', templates: ['bigNumber'] },
   };
+}
+
+/** Marks an app that came from outside seyo (pasted HTML, a .html file, a 담기 링크). */
+export const IMPORT_MARK = '<!--seyo:import-->';
+
+/**
+ * 가져오기: an HTML tool made elsewhere (Claude, ChatGPT…) becomes a seyo page. It keeps its own
+ * layout (not an A4 sheet), and its localStorage is kept in the page (see appdoc bridge), so the
+ * data follows the account to every device.
+ */
+export function importedPage(html: string, name?: string): Page {
+  const p = appPage(withImportMark(html), name?.trim() || '가져온 도구', undefined);
+  if (name?.trim()) p.name = name.trim().slice(0, 24);
+  return p;
+}
+
+export function withImportMark(html: string): string {
+  const src = html.trim();
+  return src.startsWith(IMPORT_MARK) ? src : IMPORT_MARK + src;
+}
+
+/** Does this look like an HTML tool (not empty, not a link)? */
+export function looksLikeHtml(text: string): boolean {
+  return /<(html|body|div|script|style|main|section|!doctype)[\s>]/i.test(text);
 }
 
 /**

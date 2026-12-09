@@ -14,9 +14,15 @@ from app.reminders import due_messages
 
 
 @pytest.fixture(autouse=True)
-def fresh_db():
+def fresh_db(monkeypatch):
+    from app import guard
+
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
+    guard.reset()
+    # the burst limits get their own test; elsewhere many calls in a row are normal
+    monkeypatch.setattr(guard, "PER_IP", [(10_000, 60)])
+    monkeypatch.setattr(guard, "PER_PERSON", [(10_000, 60)])
     yield
 
 
@@ -163,10 +169,10 @@ def test_monthly_ai_limit(client, monkeypatch):
 
 def test_guest_edit_limit(client):
     g = {"X-Device-Id": "install-abc12345"}
-    assert client.get("/ai/guest/usage", headers=g).json() == {"limit": 5, "left": 5, "period": "trial"}
-    for i in range(5):
+    assert client.get("/ai/guest/usage", headers=g).json() == {"limit": 3, "left": 3, "period": "trial"}
+    for i in range(3):
         r = client.post("/ai/guest/edit", json={"page": PAGE, "command": "하늘색으로 바꿔줘"}, headers=g)
-        assert r.status_code == 200 and r.json()["left"] == 4 - i
+        assert r.status_code == 200 and r.json()["left"] == 2 - i
     assert client.post("/ai/guest/edit", json={"page": PAGE, "command": "하늘색으로 바꿔줘"}, headers=g).status_code == 402
     # another install is separate; a missing id is refused
     assert client.post("/ai/guest/edit", json={"page": PAGE, "command": "메모 칸 넣어줘"}, headers={"X-Device-Id": "install-zzz99999"}).json()["page"]["memo"] == ""
@@ -390,7 +396,7 @@ def test_pinterest_links_and_host_guard():
 
 
 def test_guest_first_page_is_free(client, monkeypatch):
-    """Onboarding: making the first page doesn't use one of the 5 tries; edits do."""
+    """Onboarding: making the first page doesn't use one of the 3 tries; edits do."""
     import json as _json
 
     from app import code
@@ -406,9 +412,9 @@ def test_guest_first_page_is_free(client, monkeypatch):
         return _json.loads(r.text.strip().split("\n")[-1])
 
     for _ in range(2):  # the first page and one retry
-        assert last(client.post("/ai/app", json={"prompt": "위클리 만들어줘"}, headers=g))["left"] == 5
-    assert last(client.post("/ai/app", json={"prompt": "또 만들어줘"}, headers=g))["left"] == 4  # past the free ones
-    assert last(client.post("/ai/app", json={"prompt": "색 바꿔줘", "html": "<html></html>"}, headers=g))["left"] == 3
+        assert last(client.post("/ai/app", json={"prompt": "위클리 만들어줘"}, headers=g))["left"] == 3
+    assert last(client.post("/ai/app", json={"prompt": "또 만들어줘"}, headers=g))["left"] == 2  # past the free ones
+    assert last(client.post("/ai/app", json={"prompt": "색 바꿔줘", "html": "<html></html>"}, headers=g))["left"] == 1
 
 
 def test_kakao_web_code_login(client, monkeypatch):
@@ -510,3 +516,218 @@ def test_plus_new_pages_use_smart_model_up_to_cap(client, monkeypatch):
         client.post("/ai/app", json={"prompt": "위클리"}, headers=h)
     client.post("/ai/app", json={"prompt": "색 바꿔줘", "html": "<html></html>"}, headers=h)
     assert seen == [False, True, True, False, False]  # cap of 2, then the free model; edits stay on it
+
+
+def test_copy_link_only_when_published_and_without_data(client):
+    owner = login(client, "a", "현진")
+    app_page = {**PAGE, "name": "여행 정산", "main": {"kind": "app", "html": "<!--seyo:import--><html><body>hi</body></html>", "state": {"__ls": {"spent": "120000"}}}}
+    page = client.post("/pages", json={"page": app_page}, headers=owner).json()
+    # off until the owner sends the 담기 링크
+    assert client.get(f"/copies/{page['id']}").status_code == 404
+    client.patch(f"/pages/{page['id']}", json={"patch": {"published": True}}, headers=owner)
+    r = client.get(f"/copies/{page['id']}")  # no login needed
+    assert r.status_code == 200
+    body = r.json()
+    assert body["name"] == "여행 정산" and "hi" in body["html"] and body["owner"]["name"] == "현진"
+    assert "120000" not in r.text  # the owner's data never goes out
+    # a block page can't be copied even if flagged
+    block = client.post("/pages", json={"page": {**PAGE, "published": True}}, headers=owner).json()
+    assert client.get(f"/copies/{block['id']}").status_code == 404
+
+
+def test_market_lists_published_tools_most_taken_first(client):
+    a = login(client, "a", "현진")
+    b = login(client, "b", "지수")
+    tool = lambda n: {**PAGE, "name": n, "main": {"kind": "app", "html": f"<html><title>{n}</title></html>", "state": {"secret": "내 일기"}}}
+    p1 = client.post("/pages", json={"page": {**tool("물 마시기"), "published": True}}, headers=a).json()
+    p2 = client.post("/pages", json={"page": {**tool("여행 정산"), "published": True}}, headers=b).json()
+    client.post("/pages", json={"page": tool("비공개 도구")}, headers=b)
+    # 심사 전에는 마켓에 안 보이고, 관리자만 통과시킬 수 있어요
+    assert client.get("/market").json() == []
+    from app.config import get_settings
+
+    get_settings().admin_token = "adm"
+    assert client.post(f"/admin/review/{p1['id']}", json={"ok": True}).status_code == 403
+    for p in (p1, p2):
+        assert client.post(f"/admin/review/{p['id']}", json={"ok": True}, headers={"X-Admin-Token": "adm"}).status_code == 200
+    client.patch(f"/pages/{p1['id']}", json={"patch": {"approved": True}}, headers=a)  # owners can't self-approve (no-op)
+    client.post(f"/copies/{p2['id']}/taken")
+    client.post(f"/copies/{p2['id']}/taken")
+    r = client.get("/market")
+    names = [i["name"] for i in r.json()]
+    assert names == ["여행 정산", "물 마시기"] and r.json()[0]["copies"] == 2
+    assert "내 일기" not in r.text
+    assert [i["name"] for i in client.get("/market", params={"q": "물"}).json()] == ["물 마시기"]
+    # the owner's edits can't reset the count
+    client.patch(f"/pages/{p2['id']}", json={"patch": {"copies": 0, "name": "여행 정산표"}}, headers=b)
+    assert client.get("/market").json()[0]["copies"] == 2
+    # taking it off the market
+    client.patch(f"/pages/{p1['id']}", json={"patch": {"published": False}}, headers=a)
+    assert [i["name"] for i in client.get("/market").json()] == ["여행 정산표"]
+
+
+def test_feedback_without_login_is_kept(client):
+    r = client.post("/feedback", json={"text": "버튼 색 바꾸기가 잘 됐어요", "context": {"page": "여행 정산표"}})
+    assert r.status_code == 201
+    assert client.post("/feedback", json={"text": ""}).status_code == 422
+
+
+def test_order_interview_then_order(client, monkeypatch):
+    from app import ai
+
+    monkeypatch.setattr(ai, "provider", lambda: "rules")  # scripted interview
+    msgs = [{"role": "user", "text": "과외 학생 일정 관리 도구가 필요해요"}]
+    for _ in range(3):
+        r = client.post("/order/chat", json={"messages": msgs}, headers={"X-Device-Id": "device-order-1"}).json()
+        assert r["done"] is False
+        msgs += [{"role": "assistant", "text": r["reply"]}, {"role": "user", "text": "화목 수업이에요"}]
+    r = client.post("/order/chat", json={"messages": msgs}, headers={"X-Device-Id": "device-order-1"}).json()
+    assert r["done"] and r["markdown"].startswith("# ")
+    ok = client.post("/orders", json={"title": r["title"], "markdown": r["markdown"]})
+    assert ok.status_code == 201
+    assert client.post("/order/chat", json={"messages": [{"role": "user", "text": "x", "images": ["http://evil"]}]}, headers={"X-Device-Id": "device-order-1"}).status_code == 422
+
+
+def test_order_progress_cancel_and_one_at_a_time(client, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "admin_token", "adm")
+    h = login(client, "o", "주문자")
+    body = {"title": "과외 일정표", "markdown": "# 과외 일정표\n- 학생 5명", "contact": "kakao: abc"}
+    a = client.post("/orders", json=body, headers=h).json()
+    # one live order at a time
+    assert client.post("/orders", json=body, headers=h).status_code == 409
+    # cancel while 세요 hasn't looked yet → a new order is fine again
+    assert client.post(f"/orders/{a['id']}/cancel", headers=h).json()["status"] == "canceled"
+    b = client.post("/orders", json=body, headers=h).json()
+    adm = {"X-Admin-Token": "adm"}
+    assert client.post(f"/admin/orders/{b['id']}", json={"status": "seen"}).status_code == 403
+    client.post(f"/admin/orders/{b['id']}", json={"status": "seen"}, headers=adm)
+    assert client.post(f"/orders/{b['id']}/cancel", headers=h).status_code == 409  # too late
+    assert client.post(f"/admin/orders/{b['id']}", json={"status": "ready"}, headers=adm).status_code == 422
+    client.post(f"/admin/orders/{b['id']}", json={"status": "ready", "tool": "pg_x", "note": "다 됐어요"}, headers=adm)
+    r = client.get(f"/orders/{b['id']}", headers=h).json()
+    assert r["status"] == "ready" and r["tool"] == "pg_x" and r["note"] == "다 됐어요"
+    # a guest follows theirs with the key; nobody else sees it
+    g = client.post("/orders", json=body).json()
+    assert client.get(f"/orders/{g['id']}", headers={"X-Order-Key": g["key"]}).json()["status"] == "sent"
+    assert client.get(f"/orders/{g['id']}").status_code == 404
+    assert client.get(f"/orders/{g['id']}", headers=h).status_code == 404
+
+
+def test_profile_face_color_bio(client):
+    h = login(client, "p", "현진")
+    r = client.patch("/me", json={"face": "🌷", "bg": "#D7E5F6", "bio": "플래너 만드는 사람"}, headers=h).json()
+    assert r["initial"] == "🌷" and r["bg"] == "#D7E5F6" and r["bio"] == "플래너 만드는 사람"
+    assert client.patch("/me", json={"bg": "#000000"}, headers=h).status_code == 422
+    assert client.patch("/me", json={"face": ""}, headers=h).json()["initial"] == "현"
+
+
+def test_maker_profile_and_follow(client):
+    maker = login(client, "mk", "만든이")
+    fan = login(client, "fan", "팬")
+    mid = client.get("/me", headers=maker).json()["id"]
+    p = client.get(f"/makers/{mid}").json()
+    assert p["maker"]["name"] == "만든이" and p["followers"] == 0 and p["following"] is False
+    assert client.post(f"/makers/{mid}/follow").status_code == 401  # login needed
+    assert client.post(f"/makers/{mid}/follow", headers=fan).json() == {"following": True, "followers": 1}
+    assert client.post(f"/makers/{mid}/follow", headers=fan).json()["followers"] == 1  # once
+    assert client.get(f"/makers/{mid}", headers=fan).json()["following"] is True
+    assert [m["name"] for m in client.get("/following", headers=fan).json()] == ["만든이"]
+    assert client.post(f"/makers/{mid}/follow", headers=maker).status_code == 400  # not yourself
+    assert [p["name"] for p in client.get(f"/makers/{mid}/people?kind=followers").json()] == ["팬"]
+    fid = client.get("/me", headers=fan).json()["id"]
+    assert [p["name"] for p in client.get(f"/makers/{fid}/people?kind=following").json()] == ["만든이"]
+    assert client.delete(f"/makers/{mid}/follow", headers=fan).json()["followers"] == 0
+
+
+def test_ai_cost_guards(client, monkeypatch):
+    from app import ai, guard
+    from app.config import get_settings
+
+    monkeypatch.setattr(ai, "provider", lambda: "rules")
+    dev = {"X-Device-Id": "device-guard-1"}
+    msgs = {"messages": [{"role": "user", "text": "일정 도구"}]}
+    # burst: per person per minute
+    monkeypatch.setattr(guard, "PER_PERSON", [(3, 60)])
+    assert [client.post("/order/chat", json=msgs, headers=dev).status_code for _ in range(4)] == [200, 200, 200, 429]
+    # the service's daily budget stops every caller
+    guard.reset()
+    monkeypatch.setattr(guard, "PER_PERSON", [(10_000, 60)])
+    monkeypatch.setattr(get_settings(), "ai_daily_budget", 3)  # 3 already used above
+    assert client.post("/order/chat", json=msgs, headers={"X-Device-Id": "device-guard-2"}).status_code == 503
+    # turns per person per day
+    monkeypatch.setattr(get_settings(), "ai_daily_budget", 0)
+    monkeypatch.setattr(get_settings(), "order_turns_per_day", 2)  # per IP: 6 (3 used above)
+    h = {"X-Device-Id": "device-guard-3"}
+    assert [client.post("/order/chat", json=msgs, headers=h).status_code for _ in range(3)] == [200, 200, 429]
+    # no device id, no account → refused before any model call
+    assert client.post("/order/chat", json=msgs).status_code == 400
+    # spoofed X-Forwarded-For: only the last hop (our proxy's) counts
+    from starlette.requests import Request
+
+    req = Request({"type": "http", "headers": [(b"x-forwarded-for", b"1.1.1.1, 9.9.9.9")], "client": ("127.0.0.1", 1)})
+    assert guard.client_ip(req) == "9.9.9.9"
+
+
+def test_order_dev_shortcut(client, monkeypatch):
+    """개발 모드: 'test' jumps straight to a finished 주문서 (never in production: DEV_LOGIN is off there)."""
+    from app.config import get_settings
+
+    r = client.post("/order/chat", json={"messages": [{"role": "user", "text": "test"}]}, headers={"X-Device-Id": "device-dev-1"}).json()
+    assert r["done"] and r["markdown"].startswith("# ")
+    monkeypatch.setattr(get_settings(), "dev_login", False)
+    r = client.post("/order/chat", json={"messages": [{"role": "user", "text": "test"}]}, headers={"X-Device-Id": "device-dev-1"}).json()
+    assert not (r["done"] and r["title"] == "테스트 주문")
+
+
+def test_star_ratings(client):
+    from app.db import SessionLocal
+    from app.models import Page
+
+    owner = login(client, "ro", "만든이")
+    pid = client.post("/pages", json={"page": PAGE}, headers=owner).json()["id"]
+    with SessionLocal() as db:
+        p = db.get(Page, pid)
+        p.doc = {**p.doc, "published": True, "approved": True}
+        db.commit()
+    fan = login(client, "rf", "팬")
+    assert client.put(f"/market/{pid}/rating", json={"stars": 5}, headers=fan).json()["mine"] == 5
+    assert client.put(f"/market/{pid}/rating", json={"stars": 4}, headers=fan).json()["count"] == 1  # one per person
+    r = client.put(f"/market/{pid}/rating", json={"stars": 2}, headers={"X-Device-Id": "device-rate-1"}).json()
+    assert r["count"] == 2 and r["avg"] == 3.0 and r["counts"] == [0, 1, 0, 1, 0]
+    assert client.put(f"/market/{pid}/rating", json={"stars": 5}, headers=owner).status_code == 400
+    assert client.put(f"/market/{pid}/rating", json={"stars": 9}, headers=fan).status_code == 422
+
+
+def test_unique_handle_and_photo(client):
+    a = login(client, "ha", "같은이름")
+    b = login(client, "hb", "같은이름")  # nicknames may repeat
+    assert client.patch("/me", json={"handle": "@Seyo.maker"}, headers=a).json()["handle"] == "seyo.maker"
+    assert client.patch("/me", json={"handle": "seyo.maker"}, headers=b).status_code == 409
+    assert client.get("/handles/seyo.maker", headers=b).json()["ok"] is False
+    assert client.get("/handles/seyo.maker", headers=a).json()["ok"] is True  # it's mine
+    assert client.patch("/me", json={"handle": "a!"}, headers=b).status_code == 422
+    assert client.patch("/me", json={"photo": "data:image/jpeg;base64,AAAA"}, headers=a).json()["photo"].startswith("data:image/")
+    assert client.patch("/me", json={"photo": "http://x"}, headers=a).status_code == 422
+
+
+def test_bubble_comments(client):
+    owner = login(client, "co", "주인")
+    friend = login(client, "cf", "친구")
+    stranger = login(client, "cs", "모르는이")
+    page = client.post("/pages", json={"page": PAGE}, headers=owner).json()
+    token = client.post(f"/pages/{page['id']}/invite/reset", headers=owner).json()["inviteToken"]
+    client.post(f"/invites/{token}/join", headers=friend)
+    pin = client.post(f"/pages/{page['id']}/comments", json={"text": "여기 색 바꾸자", "x": 0.3, "y": 0.6}, headers=friend).json()
+    assert pin["x"] == 0.3 and pin["author"]["name"] == "친구"
+    reply = client.post(f"/pages/{page['id']}/comments", json={"text": "좋아", "parentId": pin["id"]}, headers=owner).json()
+    assert reply["parentId"] == pin["id"] and reply["y"] == 0.6
+    assert len(client.get(f"/pages/{page['id']}/comments", headers=owner).json()) == 2
+    assert client.get(f"/pages/{page['id']}/comments", headers=stranger).status_code in (403, 404)
+    assert client.post(f"/pages/{page['id']}/comments", json={"text": "x", "x": 2, "y": 0}, headers=owner).status_code == 422
+    assert client.patch(f"/comments/{pin['id']}", json={"resolved": True}, headers=owner).json()["resolved"] is True
+    assert client.patch(f"/comments/{pin['id']}", json={"text": "남의 글"}, headers=owner).status_code == 403
+    assert client.delete(f"/comments/{pin['id']}", headers=stranger).status_code in (403, 404)
+    assert client.delete(f"/comments/{pin['id']}", headers=friend).status_code == 204
+    assert client.get(f"/pages/{page['id']}/comments", headers=owner).json() == []  # the thread went with the pin

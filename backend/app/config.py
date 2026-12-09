@@ -60,18 +60,27 @@ class Settings(BaseSettings):
 
     # Free plan limits. AI counts = generate + edit, KST calendar month.
     free_pages: int = 5
-    free_ai_edits_per_month: int = 30  # 바이브 코딩 ≈ ₩15–25 a try → worst case ≈ ₩600 per free user per month
+    # 세요에게 말하세요: finished 주문서 (Markdown + photos) are posted to this Discord channel webhook
+    discord_order_webhook: str = ""
+    # 마켓 심사: approving / rejecting a tool needs this token (X-Admin-Token); empty = admin off
+    admin_token: str = ""
+    # 비용 공격 방어: AI calls the whole service makes per day (KST) at most; 0 = off
+    ai_daily_budget: int = 3000
+    # 세요에게 말하세요: interview turns per person (account or device) per day
+    order_turns_per_day: int = 40
+    free_ai_edits_per_month: int = 10  # 말로 고치기 is 실험실(베타) and tokens are tight: keep the free plan small
     plus_ai_edits_per_month: int = 300  # fair-use cap; on Haiku ≈ ₩3 a use → ≈ ₩900 worst case
     # plus: new pages on Sonnet (≈ ₩80–130 each at list price), then Haiku. 15 → worst case ≈ ₩2,850/월
     # with the 300 uses above, under ₩4,900/월 and ₩39,000/년 (≈ ₩3,250/월) after the store's 15%.
     plus_smart_creates_per_month: int = 15
     # Onboarding before login (no account): per device, lifetime, plus a per-IP daily backstop
-    guest_ai_edits: int = 5
+    guest_ai_edits: int = 3
     guest_free_creates: int = 2  # onboarding first page (+ one retry) doesn't use a try
     guest_ai_edits_per_ip_per_day: int = 40
 
     # Invite links
     public_base_url: str = "http://localhost:8000"
+    public_web_url: str = "https://app.sayitseyo.kr"
     app_scheme: str = "seyo"
     app_store_url: str = "https://apps.apple.com/app/id0000000000"
 

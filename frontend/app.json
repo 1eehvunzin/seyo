@@ -45,6 +45,7 @@
     },
     "plugins": [
       "expo-router",
+      ["expo-notifications", { "color": "#1D1D1F" }],
       [
         "expo-font",
         {

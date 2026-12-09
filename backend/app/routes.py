@@ -1,6 +1,8 @@
 import json
 import logging
+import secrets
 import random
+import re
 from datetime import datetime, timedelta, timezone
 from html import escape
 from typing import Any, Literal
@@ -13,13 +15,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from . import ai, code, pinterest
+from . import ai, code, order, pinterest
 from .auth import LoginError, current_user, kakao_code_to_token, optional_user, issue_token, upsert_user, verify_apple, verify_kakao
 from .billing import BillingError, verify_apple_jws, verify_signed_transaction
 from .config import get_settings
 from .db import SessionLocal, get_db
-from .models import AiUsage, Device, GuestUsage, Membership, Page, Purchase, User, new_token, now
-from .serialize import page_out, person
+from .models import AiUsage, Device, Comment, Feedback, Follow, GuestUsage, Rating, Membership, Page, Purchase, User, new_token, now
+from .serialize import FACE_COLORS, page_out, person
+from . import guard, reminders
 
 log = logging.getLogger("seyo.routes")
 
@@ -119,6 +122,14 @@ class MePatch(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=20)
     # true = 만 14세 이상이고 약관·개인정보 처리방침에 동의 (once per account)
     agreed: bool | None = None
+    # 프로필: face = one emoji or letter ("" = back to the name's first letter), bg from the palette
+    face: str | None = Field(None, max_length=8)
+    bg: str | None = None
+    bio: str | None = Field(None, max_length=60)
+    # @아이디: 3–20 of a-z 0-9 . _ (unique); "" clears it
+    handle: str | None = Field(None, max_length=20)
+    # profile photo: a small image data URL ("" = back to the letter)
+    photo: str | None = Field(None, max_length=300_000)
 
 
 @router.patch("/me", tags=["me"])
@@ -132,8 +143,43 @@ def update_me(body: MePatch, user: User = Depends(current_user), db: Session = D
         user.name = name
     if body.agreed and user.agreed_at is None:
         user.agreed_at = now()
+    if body.face is not None:
+        face = body.face.strip()
+        if len(face) > 2 and not any(ord(c) > 0x2000 for c in face):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "프로필 글자는 한 글자나 이모지 하나만 돼요")
+        user.face = face or None
+    if body.bg is not None:
+        if body.bg not in FACE_COLORS:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "고를 수 있는 색이 아니에요")
+        user.face_bg = body.bg
+    if body.bio is not None:
+        user.bio = " ".join(body.bio.split()) or None
+    if body.handle is not None:
+        h = body.handle.strip().lstrip("@").lower()
+        if h and not HANDLE.fullmatch(h):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "아이디는 영어 소문자·숫자·마침표·밑줄로 3~20자예요")
+        if h and db.query(User).filter(User.handle == h, User.id != user.id).first():
+            raise HTTPException(status.HTTP_409_CONFLICT, "이미 쓰고 있는 아이디예요")
+        user.handle = h or None
+    if body.photo is not None:
+        if body.photo and not body.photo.startswith("data:image/"):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "사진을 다시 골라 주세요")
+        user.photo = body.photo or None
     db.commit()
     return _me_out(user)
+
+
+HANDLE = re.compile(r"[a-z0-9](?:[a-z0-9._]{1,18})[a-z0-9]")
+
+
+@router.get("/handles/{handle}", tags=["me"])
+def handle_free(handle: str, user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    """Is this @아이디 free? (checked while typing)"""
+    h = handle.strip().lstrip("@").lower()
+    if not HANDLE.fullmatch(h):
+        return {"ok": False, "reason": "아이디는 영어 소문자·숫자·마침표·밑줄로 3~20자예요"}
+    taken = db.query(User).filter(User.handle == h, *([User.id != user.id] if user else [])).first()
+    return {"ok": not taken, "reason": "이미 쓰고 있는 아이디예요" if taken else ""}
 
 
 @router.post("/me/paywall-seen", tags=["me"])
@@ -209,9 +255,14 @@ def create_page(body: PageCreate, user: User = Depends(current_user), db: Sessio
         raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, "무료로는 여기까지 만들 수 있어요")
     if not isinstance(body.page.get("main"), dict) or "kind" not in body.page["main"]:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "페이지 내용이 비어 있어요")
-    p = Page(owner_id=user.id, doc=_clean(body.page))
+    doc = _clean(body.page)
+    doc.pop("approved", None)  # 마켓 심사: only an admin sets it
+    doc.pop("copies", None)
+    p = Page(owner_id=user.id, doc=doc)
     db.add(p)
     db.commit()
+    if doc.get("published"):
+        _review_notice(p, user, db)
     return page_out(p, user)
 
 
@@ -229,6 +280,9 @@ def update_page(page_id: str, body: PagePatch, user: User = Depends(current_user
     if body.base_version is not None and body.base_version != p.version:
         raise HTTPException(status.HTTP_409_CONFLICT, "다른 사람이 먼저 고쳤어요. 새로 불러올게요")
     patch = _clean(body.patch)
+    patch.pop("copies", None)  # 마켓 count: only /copies/{id}/taken moves it
+    patch.pop("approved", None)  # 마켓 심사: only an admin sets it
+    asked_review = bool(patch.get("published")) and not p.doc.get("published")
     if role == "member":
         extra = set(patch) - MEMBER_WRITABLE
         if extra:
@@ -238,9 +292,14 @@ def update_page(page_id: str, body: PagePatch, user: User = Depends(current_user
         if "memo" in patch and p.doc.get("memo") is None:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "메모 칸은 방장만 만들 수 있어요")
     p.doc = {**p.doc, **patch}
+    if "main" in patch and p.doc.get("approved"):
+        p.doc = {**p.doc, "approved": False}  # changed tool → 심사 again
+        asked_review = bool(p.doc.get("published"))
     p.version += 1
     p.updated_at = now()
     db.commit()
+    if asked_review:
+        _review_notice(p, user, db)
     return page_out(p, user)
 
 
@@ -306,7 +365,220 @@ def join(token: str, user: User = Depends(current_user), db: Session = Depends(g
         db.add(Membership(page_id=p.id, user_id=user.id))
         db.commit()
         db.refresh(p)
+        # the owner hears about it (and nobody else's details go anywhere)
+        reminders.push_to(db, p.owner_id, p.doc.get("name", "seyo"), f"{user.name or '친구'}님이 초대 링크로 들어와 함께 써요", {"url": f"/page/{p.id}"})
     return page_out(p, user)
+
+
+# ───────── comments (피그마식 버블) ─────────
+
+
+def _comment_out(c: Comment) -> dict:
+    return {"id": c.id, "parentId": c.parent_id, "x": c.x, "y": c.y, "text": c.text, "resolved": c.resolved, "author": person(c.user), "createdAt": c.created_at.isoformat() if c.created_at else None}
+
+
+@router.get("/pages/{page_id}/comments", tags=["comments"])
+def list_comments(page_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Pins and their threads, oldest first. People on the page only."""
+    _require(_get_page(db, page_id), user)
+    return [_comment_out(c) for c in db.query(Comment).filter(Comment.page_id == page_id).order_by(Comment.created_at)]
+
+
+class CommentIn(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    x: float = Field(0, ge=0, le=1)
+    y: float = Field(0, ge=0, le=1)
+    parent_id: str | None = Field(None, alias="parentId")
+
+    model_config = {"populate_by_name": True}
+
+
+@router.post("/pages/{page_id}/comments", status_code=201, tags=["comments"])
+def add_comment(page_id: str, body: CommentIn, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    p = _get_page(db, page_id)
+    _require(p, user)
+    guard.burst(request, user.id)
+    root = None
+    if body.parent_id:
+        root = db.get(Comment, body.parent_id)
+        if not root or root.page_id != page_id or root.parent_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "댓글을 찾을 수 없어요")
+    c = Comment(page_id=page_id, user_id=user.id, parent_id=root.id if root else None, x=root.x if root else body.x, y=root.y if root else body.y, text=body.text.strip())
+    if root:
+        root.resolved = False
+    db.add(c)
+    db.commit()
+    db.refresh(c)
+    # everyone else on the page hears about it
+    others = {p.owner_id, *[m.user_id for m in p.memberships]} - {user.id}
+    for uid in others:
+        reminders.push_to(db, uid, p.doc.get("name", "seyo"), f"{user.name or '친구'}님의 댓글: {c.text[:60]}", {"url": f"/page/{p.id}?comment={root.id if root else c.id}"})
+    return _comment_out(c)
+
+
+class CommentPatch(BaseModel):
+    resolved: bool | None = None
+    text: str | None = Field(None, min_length=1, max_length=1000)
+
+
+@router.patch("/comments/{comment_id}", tags=["comments"])
+def edit_comment(comment_id: str, body: CommentPatch, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """해결 (anyone on the page) or edit the text (the author)."""
+    c = db.get(Comment, comment_id)
+    if not c:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "댓글을 찾을 수 없어요")
+    _require(_get_page(db, c.page_id), user)
+    if body.resolved is not None:
+        c.resolved = body.resolved
+    if body.text is not None:
+        if c.user_id != user.id:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "내 댓글만 고칠 수 있어요")
+        c.text = body.text.strip()
+    db.commit()
+    return _comment_out(c)
+
+
+@router.delete("/comments/{comment_id}", status_code=204, tags=["comments"])
+def delete_comment(comment_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """The author (or the page owner) deletes it; a pin takes its thread with it."""
+    c = db.get(Comment, comment_id)
+    if not c:
+        return
+    p = _get_page(db, c.page_id)
+    _require(p, user)
+    if c.user_id != user.id and p.owner_id != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "내 댓글만 지울 수 있어요")
+    if not c.parent_id:
+        db.query(Comment).filter(Comment.parent_id == c.id).delete()
+    db.delete(c)
+    db.commit()
+
+
+@router.get("/copies/{page_id}", tags=["sharing"])
+def copy_preview(page_id: str, db: Session = Depends(get_db)):
+    """담기 링크: a code app the owner opened for copying (doc.published). Only the app itself goes
+    out (name + HTML), never what the owner wrote in it, so anyone with the link gets a blank copy."""
+    p = db.get(Page, page_id)
+    main = (p.doc.get("main") or {}) if p else {}
+    if not p or not p.doc.get("published") or main.get("kind") != "app":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "이 링크로는 담을 수 없어요")
+    return {"name": p.doc.get("name", ""), "html": main.get("html", ""), "device": p.doc.get("device"), "owner": person(p.owner), "desc": p.doc.get("desc") or "", "copies": int(p.doc.get("copies") or 0)}
+
+
+@router.post("/copies/{page_id}/taken", status_code=204, tags=["sharing"])
+def copy_taken(page_id: str, db: Session = Depends(get_db)):
+    """Someone put this tool in their pages: counted for the 마켓 (담은 사람 n명)."""
+    p = db.get(Page, page_id)
+    if not p or not p.doc.get("published"):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "이 링크로는 담을 수 없어요")
+    p.doc = {**p.doc, "copies": int(p.doc.get("copies") or 0) + 1}
+    db.commit()
+    return Response(status_code=204)
+
+
+@router.get("/market", tags=["sharing"])
+def market(q: str = "", db: Session = Depends(get_db)):
+    """seyo 마켓: tools people put up (published code apps), most taken first. No login needed.
+    Like /copies, only the tool goes out (name + HTML), never what its owner wrote in it."""
+    items = [t for t in _market_tools(db) if not q or q.strip().lower() in t["name"].lower()]
+    items.sort(key=lambda i: i["copies"], reverse=True)
+    return items[:60]
+
+
+def _market_tools(db: Session, owner_id: str | None = None) -> list[dict]:
+    rows = db.query(Page).filter(*([Page.owner_id == owner_id] if owner_id else [])).order_by(Page.updated_at.desc()).limit(500).all()
+    out = []
+    for p in rows:
+        main = p.doc.get("main") or {}
+        if not p.doc.get("published") or not p.doc.get("approved") or main.get("kind") != "app":  # 심사 통과만
+            continue
+        out.append({"id": p.id, "name": p.doc.get("name", ""), "html": main.get("html", ""), "device": p.doc.get("device"), "owner": person(p.owner), "copies": int(p.doc.get("copies") or 0), "desc": p.doc.get("desc") or ""})
+    return out
+
+
+def _rater(user: User | None, device_id: str | None) -> str:
+    return f"u:{user.id}" if user else f"d:{_guest_device(device_id)}"
+
+
+def _ratings(db: Session, page_id: str, rater: str | None) -> dict:
+    rows = db.query(Rating).filter(Rating.page_id == page_id).all()
+    counts = [sum(1 for r in rows if r.stars == n) for n in range(1, 6)]
+    mine = next((r.stars for r in rows if r.rater == rater), 0) if rater else 0
+    return {"avg": round(sum(r.stars for r in rows) / len(rows), 1) if rows else 0, "count": len(rows), "counts": counts, "mine": mine}
+
+
+@router.get("/market/{page_id}/ratings", tags=["sharing"])
+def ratings(page_id: str, user: User | None = Depends(optional_user), x_device_id: str | None = Header(None), db: Session = Depends(get_db)):
+    rater = f"u:{user.id}" if user else (f"d:{x_device_id}" if x_device_id else None)
+    return _ratings(db, page_id, rater)
+
+
+class RateIn(BaseModel):
+    stars: int = Field(ge=1, le=5)
+
+
+@router.put("/market/{page_id}/rating", tags=["sharing"])
+def rate(page_id: str, body: RateIn, user: User | None = Depends(optional_user), x_device_id: str | None = Header(None), db: Session = Depends(get_db)):
+    """별점 (stars only). Not on your own tool."""
+    p = _get_page(db, page_id)
+    if not p.doc.get("approved"):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "마켓에 없는 도구예요")
+    if user and p.owner_id == user.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "내가 만든 도구에는 별점을 줄 수 없어요")
+    rater = _rater(user, x_device_id)
+    row = db.query(Rating).filter(Rating.page_id == page_id, Rating.rater == rater).first()
+    if row:
+        row.stars = body.stars
+    else:
+        db.add(Rating(page_id=page_id, rater=rater, stars=body.stars))
+    db.commit()
+    return _ratings(db, page_id, rater)
+
+
+@router.get("/makers/{user_id}", tags=["sharing"])
+def maker(user_id: str, viewer: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    """만든 사람 프로필: who they are, their tools on the 마켓, followers. No contact info, no messages."""
+    u = db.get(User, user_id)
+    if not u:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "프로필을 찾을 수 없어요")
+    tools = _market_tools(db, u.id)
+    followers = db.query(Follow).filter(Follow.maker_id == u.id).count()
+    following = bool(viewer and db.query(Follow).filter(Follow.maker_id == u.id, Follow.follower_id == viewer.id).first())
+    following_n = db.query(Follow).filter(Follow.follower_id == u.id).count()
+    return {"maker": person(u), "tools": tools, "followers": followers, "followingCount": following_n, "taken": sum(t["copies"] for t in tools), "following": following, "me": bool(viewer and viewer.id == u.id)}
+
+
+@router.post("/makers/{user_id}/follow", tags=["sharing"])
+def follow(user_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if user_id == user.id or not db.get(User, user_id):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "팔로우할 수 없어요")
+    if not db.query(Follow).filter(Follow.maker_id == user_id, Follow.follower_id == user.id).first():
+        db.add(Follow(follower_id=user.id, maker_id=user_id))
+        db.commit()
+    return {"following": True, "followers": db.query(Follow).filter(Follow.maker_id == user_id).count()}
+
+
+@router.delete("/makers/{user_id}/follow", tags=["sharing"])
+def unfollow(user_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    db.query(Follow).filter(Follow.maker_id == user_id, Follow.follower_id == user.id).delete()
+    db.commit()
+    return {"following": False, "followers": db.query(Follow).filter(Follow.maker_id == user_id).count()}
+
+
+@router.get("/makers/{user_id}/people", tags=["sharing"])
+def maker_people(user_id: str, kind: Literal["followers", "following"] = "followers", db: Session = Depends(get_db)):
+    """팔로워 / 팔로잉 목록 (profiles only: face, nickname, @아이디)."""
+    rows = db.query(Follow).filter(Follow.maker_id == user_id) if kind == "followers" else db.query(Follow).filter(Follow.follower_id == user_id)
+    ids = [f.follower_id if kind == "followers" else f.maker_id for f in rows.order_by(Follow.created_at.desc())]
+    users = {u.id: u for u in db.query(User).filter(User.id.in_(ids))} if ids else {}
+    return [person(users[i]) for i in ids if i in users]
+
+
+@router.get("/following", tags=["sharing"])
+def following_list(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """makers I follow (for the 마켓's 팔로우한 사람 row)"""
+    ids = [f.maker_id for f in db.query(Follow).filter(Follow.follower_id == user.id)]
+    return [person(u) for u in db.query(User).filter(User.id.in_(ids))] if ids else []
 
 
 @router.get("/join/{token}", response_class=HTMLResponse, include_in_schema=False)
@@ -395,14 +667,16 @@ def ai_usage(user: User = Depends(current_user), db: Session = Depends(get_db)):
 
 
 @router.post("/ai/generate", tags=["ai"])
-async def ai_generate(body: GenerateIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def ai_generate(body: GenerateIn, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    _ai_guard(db, request, user, None)
     left = _count_edit(db, user)
     page, steps, follow_ups, source = await ai.generate(body.prompt)
     return {"page": page, "steps": steps, "followUps": follow_ups, "source": source, "left": left}
 
 
 @router.post("/ai/edit", tags=["ai"])
-async def ai_edit(body: EditIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+async def ai_edit(body: EditIn, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    _ai_guard(db, request, user, None)
     left = _count_edit(db, user)
     r = await ai.edit(body.page, body.command)
     if r["page"] is None:
@@ -437,6 +711,7 @@ async def ai_app(
     NDJSON stream, see app/code.py. Before login it runs on the onboarding tries."""
     if not code.available():
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "지금은 AI를 쓸 수 없어요")
+    _ai_guard(db, request, user, x_device_id)
     repair = bool(body.error and body.html)
     images = [] if repair else [u for u in body.images if u.startswith("data:image/") and len(u) <= code.MAX_IMAGE_CHARS]
     prompt = code.repair_prompt(body.error, body.html) if repair else body.prompt
@@ -477,8 +752,13 @@ async def ai_app(
 
 
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    return fwd.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    return guard.client_ip(request)
+
+
+def _ai_guard(db: Session, request: Request, user: User | None, device_id: str | None) -> None:
+    """Every AI call: burst limits (IP + person), then the service's daily budget."""
+    guard.burst(request, user.id if user else (device_id or None))
+    guard.budget(db, _kst_day())
 
 
 def _guest_row(db: Session, kind: str, key: str, day: str = "") -> GuestUsage:
@@ -567,6 +847,7 @@ def _guest_take(db: Session, request: Request, device_id: str | None, free: bool
 @router.post("/ai/guest/edit", tags=["ai"])
 async def ai_guest_edit(body: EditIn, request: Request, x_device_id: str | None = Header(None), db: Session = Depends(get_db)):
     """말로 고치기 in the onboarding tutorial. Free tries per install, then 저장하고 시작하기 (login)."""
+    _ai_guard(db, request, None, x_device_id)
     s = get_settings()
     dev = _guest_row(db, "device", _guest_device(x_device_id))
     ip = _guest_row(db, "ip", _client_ip(request), _kst_day())
@@ -665,3 +946,247 @@ def apple_notifications(body: AppStoreNotification, db: Session = Depends(get_db
         user.plus_until = row.expires_at
     db.commit()
     return {"ok": True, "matched": True}
+
+
+class FeedbackIn(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    topic: Literal["edit", "request", "order"] = "edit"  # order = 주문 제작 후기; request = 세요에게 말하세요 (주문 제작, read by an engineer)
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.post("/feedback", status_code=201, tags=["feedback"])
+def send_feedback(body: FeedbackIn, user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    """후기 on 실험실 features, or a 주문 제작 request (세요에게 말하세요). Small context only (page name, what was asked) — never page data."""
+    ctx = {k: str(v)[:300] for k, v in list(body.context.items())[:5]}
+    db.add(Feedback(user_id=user.id if user else None, topic=body.topic, text=body.text.strip(), context=ctx))
+    db.commit()
+    return {"ok": True}
+
+
+# ───────── 세요에게 말하세요 (주문 제작) ─────────
+
+class OrderChatIn(BaseModel):
+    messages: list[order.Msg] = Field(..., min_length=1, max_length=24)
+
+
+def _check_images(msgs: list[order.Msg]) -> None:
+    imgs = [u for m in msgs for u in m.images]
+    if len(imgs) > 4 or any(not u.startswith("data:image/") or len(u) > 1_500_000 for u in imgs):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "사진은 4장까지 붙일 수 있어요")
+
+
+@router.post("/order/chat", tags=["order"])
+async def order_chat(
+    body: OrderChatIn,
+    request: Request,
+    user: User | None = Depends(optional_user),
+    x_device_id: str | None = Header(None),
+    db: Session = Depends(get_db),
+):
+    """One turn of the 주문 제작 interview (small model; a fixed script when no model is set)."""
+    if sum(1 for m in body.messages if m.role == "user") > 10:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "대화가 길어졌어요. 지금까지 내용으로 보내 주세요")
+    if sum(len(m.text) for m in body.messages) > 16000:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "대화가 길어졌어요. 지금까지 내용으로 보내 주세요")
+    _check_images(body.messages)
+    # 개발 모드 only (DEV_LOGIN, which production refuses to start with): 'test' skips the interview
+    if get_settings().dev_login and body.messages[-1].text.strip().lower() == "test":
+        return order.Turn(reply="테스트 주문서를 만들었어요. 아래에서 보내 보세요.", done=True, title="테스트 주문", markdown=order.TEST_MARKDOWN).model_dump()
+    who = user.id if user else _guest_device(x_device_id)
+    _ai_guard(db, request, user, who)
+    # turns per person per day (persisted), and per IP so new device ids don't reset it
+    s = get_settings()
+    rows = [_guest_row(db, "order", who, _kst_day()), _guest_row(db, "order-ip", _client_ip(request), _kst_day())]
+    if rows[0].edits >= s.order_turns_per_day or rows[1].edits >= s.order_turns_per_day * 3:
+        db.rollback()
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "오늘은 많이 이야기했어요. 내일 이어서 말해 주세요")
+    for r in rows:
+        r.edits += 1
+    db.commit()
+    return (await order.chat(body.messages)).model_dump()
+
+
+class OrderIn(BaseModel):
+    title: str = Field(..., min_length=1, max_length=80)
+    markdown: str = Field(..., min_length=1, max_length=8000)
+    contact: str = Field("", max_length=120)  # optional: progress comes as an app notification and on the order screen
+    images: list[str] = Field(default_factory=list, max_length=4)
+
+
+def _review_notice(p: Page, user: User, db: Session) -> None:
+    reminders.push_to(db, user.id, p.doc.get("name", "내 도구"), "마켓 심사를 신청했어요. 보통 1~2일 걸리고, 결과도 알림으로 알려 드려요", {"url": f"/page/{p.id}"})
+    web = get_settings().public_web_url.rstrip("/")
+    name = p.doc.get("name", "")
+    # 심사 때는 적은 내용도 함께 봐요 (the market copy itself carries the tool only)
+    state = (p.doc.get("main") or {}).get("state") or {}
+    files = {"files[0]": (f"{p.id}-state.json", json.dumps(state, ensure_ascii=False, indent=1).encode("utf-8"), "application/json")} if state else None
+    _discord(
+        f"**마켓 심사 요청 · {name}**\n"
+        f"올린 사람: {user.name} · 미리 보기 {web}/get/{p.id}\n"
+        f"적은 내용: {'첨부 파일' if state else '아직 없음'}\n"
+        f'통과/반려: `POST /admin/review/{p.id}` · body `{{"ok": true}}` (X-Admin-Token)',
+        files,
+    )
+
+
+def _discord(content: str, files: dict | None = None) -> None:
+    """Post to the seyo 운영 Discord channel (orders, 마켓 심사). Quietly skipped when not set."""
+    url = get_settings().discord_order_webhook
+    if not url:
+        return
+    def post(text: str, f: dict | None) -> httpx.Response:
+        return httpx.post(url, data={"payload_json": json.dumps({"content": text[:1900], "allowed_mentions": {"parse": []}})}, files=f or None, timeout=30)
+
+    try:
+        r = post(content, files)
+        if r.status_code >= 400:
+            # Discord refuses big uploads (iPad photos are larger than web ones): say why, then send the text alone
+            log.warning("discord webhook %s: %s", r.status_code, r.text[:300])
+            if files:
+                note = f"\n(첨부 {len(files)}개는 Discord가 받지 않았어요: {r.status_code}. 주문 원문은 DB `feedback`에 있어요)"
+                r2 = post(content[: 1900 - len(note)] + note, None)
+                if r2.status_code >= 400:
+                    log.warning("discord webhook (text only) %s: %s", r2.status_code, r2.text[:300])
+    except httpx.HTTPError as e:
+        log.warning("discord webhook failed: %s", e)
+
+
+def _to_discord(o: Feedback, images: list[str]) -> None:
+    import base64
+
+    head = (
+        f"**새 주문 제작 요청 · {o.context.get('title', '')}**\n{'계정 `' + o.user_id + '`' if o.user_id else '로그인 없이'} · id `{o.id}`\n"
+        f'진행 알리기: `POST /admin/orders/{o.id}` · body `{{"status": "seen" | "making" | "ready", "tool": "<page id>"}}` (X-Admin-Token)'
+    )
+    files = {"files[0]": (f"{o.id}.md", o.text.encode("utf-8"), "text/markdown")}
+    for i, u in enumerate(images[:4]):
+        meta, _, data = u.partition(",")
+        ext = "png" if "png" in meta else "jpg"
+        files[f"files[{i + 1}]"] = (f"ref-{i + 1}.{ext}", base64.b64decode(data), f"image/{ext}")
+    _discord(head, files)
+
+
+# 주문 제작 progress: sent (접수, cancellable) → seen (세요가 확인) → making → ready (a tool to 받기) | canceled
+ORDER_LIVE = ("sent", "seen", "making")
+
+
+def _order_out(o: Feedback) -> dict:
+    c = o.context or {}
+    return {
+        "id": o.id,
+        "title": c.get("title", ""),
+        "markdown": o.text,
+        "status": c.get("status", "sent"),
+        "note": c.get("note", ""),
+        "tool": c.get("tool"),
+        "taken": bool(c.get("taken")),
+        "createdAt": o.created_at.isoformat() if o.created_at else None,
+    }
+
+
+def _my_order(db: Session, order_id: str, user: User | None, key: str | None) -> Feedback:
+    o = db.get(Feedback, order_id)
+    if not o or o.topic != "request":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "주문을 찾을 수 없어요")
+    mine = (user and o.user_id == user.id) or (key and key == (o.context or {}).get("key"))
+    if not mine:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "주문을 찾을 수 없어요")
+    return o
+
+
+@router.post("/orders", status_code=201, tags=["order"])
+def send_order(body: OrderIn, user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    """The finished 주문서 goes to the seyo team (stored, and posted to the Discord channel).
+    One at a time: a new order waits until the last one is ready or canceled."""
+    _check_images([order.Msg(role="user", images=body.images)])
+    if user:
+        live = [f for f in db.query(Feedback).filter(Feedback.topic == "request", Feedback.user_id == user.id) if (f.context or {}).get("status", "sent") in ORDER_LIVE]
+        if live:
+            raise HTTPException(status.HTTP_409_CONFLICT, "진행 중인 주문이 있어요. 끝나거나 취소한 뒤에 새로 말해 주세요")
+    key = secrets.token_urlsafe(16)
+    o = Feedback(
+        user_id=user.id if user else None,
+        topic="request",
+        text=body.markdown.strip(),
+        context={"title": body.title.strip(), "contact": body.contact.strip(), "photos": len(body.images), "status": "sent", "key": key},
+    )
+    db.add(o)
+    db.commit()
+    _to_discord(o, body.images)
+    return {"ok": True, "id": o.id, "key": key}
+
+
+@router.get("/orders/{order_id}", tags=["order"])
+def get_order(order_id: str, x_order_key: str | None = Header(None), user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    """How my 주문 is going. The orderer only (account, or the key given when it was sent)."""
+    return _order_out(_my_order(db, order_id, user, x_order_key))
+
+
+@router.post("/orders/{order_id}/cancel", tags=["order"])
+def cancel_order(order_id: str, x_order_key: str | None = Header(None), user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    """취소: only until 세요 has looked at it."""
+    o = _my_order(db, order_id, user, x_order_key)
+    if (o.context or {}).get("status", "sent") != "sent":
+        raise HTTPException(status.HTTP_409_CONFLICT, "세요가 이미 확인한 주문이라 취소할 수 없어요")
+    o.context = {**o.context, "status": "canceled"}
+    db.commit()
+    _discord(f"주문 취소 · {o.context.get('title', '')} · id `{o.id}`", None)
+    return _order_out(o)
+
+
+@router.post("/orders/{order_id}/taken", tags=["order"])
+def order_taken(order_id: str, x_order_key: str | None = Header(None), user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    """받기 on a ready order (the app then shows the 후기 sheet once, and the order is finished)."""
+    o = _my_order(db, order_id, user, x_order_key)
+    if (o.context or {}).get("status") != "ready":
+        raise HTTPException(status.HTTP_409_CONFLICT, "아직 준비되지 않은 주문이에요")
+    o.context = {**o.context, "taken": True}
+    db.commit()
+    return _order_out(o)
+
+
+class OrderStatusIn(BaseModel):
+    status: Literal["seen", "making", "ready", "canceled"]
+    note: str = Field("", max_length=300)
+    tool: str | None = None  # ready: the tool (page id) the orderer can 받기
+
+
+@router.post("/admin/orders/{order_id}", tags=["admin"])
+def set_order_status(order_id: str, body: OrderStatusIn, x_admin_token: str | None = Header(None), db: Session = Depends(get_db)):
+    """seyo team: move a 주문 along (확인 → 만드는 중 → 준비됨)."""
+    tok = get_settings().admin_token
+    if not tok or x_admin_token != tok:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "관리자만 할 수 있어요")
+    o = db.get(Feedback, order_id)
+    if not o or o.topic != "request":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "주문을 찾을 수 없어요")
+    if body.status == "ready" and not body.tool:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "준비된 도구(tool)를 알려 주세요")
+    o.context = {**o.context, "status": body.status, **({"note": body.note} if body.note else {}), **({"tool": body.tool} if body.tool else {})}
+    db.commit()
+    if o.user_id:
+        title = o.context.get("title", "주문 제작")
+        msg = {"seen": "세요가 주문을 확인했어요", "making": "세요가 만들기 시작했어요", "ready": "다 만들었어요! 받으러 오세요", "canceled": "주문이 취소됐어요"}[body.status]
+        reminders.push_to(db, o.user_id, title, msg, {"url": "/order"})
+    return _order_out(o)
+
+
+class ReviewIn(BaseModel):
+    ok: bool = True
+
+
+@router.post("/admin/review/{page_id}", tags=["admin"])
+def review_tool(page_id: str, body: ReviewIn, x_admin_token: str | None = Header(None), db: Session = Depends(get_db)):
+    """마켓 심사: approve (shows on the 마켓) or reject (taken off) a published tool."""
+    tok = get_settings().admin_token
+    if not tok or x_admin_token != tok:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "관리자만 할 수 있어요")
+    p = _get_page(db, page_id)
+    p.doc = {**p.doc, "approved": body.ok, **({} if body.ok else {"published": False})}
+    db.commit()
+    name = p.doc.get("name", "내 도구")
+    if body.ok:
+        reminders.push_to(db, p.owner_id, name, "심사를 통과해 마켓에 올라갔어요! 이제 누구나 받아 쓸 수 있어요", {"url": f"/get/{p.id}"})
+    else:
+        reminders.push_to(db, p.owner_id, name, "이번에는 마켓에 올리지 못했어요. 고친 뒤 다시 심사를 요청해 주세요", {"url": f"/page/{p.id}"})
+    return {"ok": True, "approved": body.ok}

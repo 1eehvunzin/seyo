@@ -1,7 +1,8 @@
+import { DotStar } from '@/components/BrandLockup';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { AccessibilityInfo, Animated, Easing, View } from 'react-native';
-import { Icon, PrimaryButton, Screen, Star, T } from '@/components/ui';
+import { Icon, PrimaryButton, Screen, T } from '@/components/ui';
 import { C } from '@/theme';
 
 /** 06 · 첫 페이지 만드는 중 — answers turn into steps one by one */
@@ -38,7 +39,7 @@ export default function Making() {
     <Screen>
       <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 44 }}>
         <Animated.View style={{ transform: [{ rotate }] }}>
-          <Star size={72} fill={C.star} outline={0.4} />
+          <DotStar size={96} />
         </Animated.View>
         <View style={{ alignItems: 'center', gap: 28 }}>
           <T w={600} s={30} ls={-0.03} accessibilityLiveRegion="polite">

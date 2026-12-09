@@ -30,6 +30,24 @@ async function shrink(uri: string): Promise<string | null> {
 }
 
 /** Opens the photo library (up to `room` photos). Resolves [] when cancelled. */
+/** 프로필 사진: one photo, cropped square from the middle, 320px (a small JPEG data URL) */
+export async function pickAvatar(): Promise<string | null> {
+  const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 1 });
+  if (r.canceled || !r.assets[0]) return null;
+  try {
+    const a = r.assets[0];
+    const side = Math.min(a.width, a.height);
+    const ref = await ImageManipulator.manipulate(a.uri)
+      .crop({ originX: (a.width - side) / 2, originY: (a.height - side) / 2, width: side, height: side })
+      .resize({ width: 320, height: 320 })
+      .renderAsync();
+    const out = await ref.saveAsync({ format: SaveFormat.JPEG, compress: 0.8, base64: true });
+    return out.base64 ? `data:image/jpeg;base64,${out.base64}` : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function pickPhotos(room = MAX_ATTACH): Promise<string[]> {
   if (room <= 0) return [];
   const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsMultipleSelection: room > 1, selectionLimit: room, quality: 1 });

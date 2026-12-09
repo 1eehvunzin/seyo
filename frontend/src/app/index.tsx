@@ -1,7 +1,8 @@
 import { router } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
-import { Animated, Pressable, View } from 'react-native';
-import { Star, T, useLayout, Wordmark } from '@/components/ui';
+import { Animated, Pressable } from 'react-native';
+import { LoadingMark } from '@/components/AppMark';
+import { T, useLayout } from '@/components/ui';
 import { useStore } from '@/store';
 import { C } from '@/theme';
 
@@ -28,16 +29,18 @@ export default function Splash() {
   }, [shown, ready, loggedIn, guest]);
   const go = () => setShown(true);
 
-  const star = Math.min(460, Math.min(width, height) * 0.55);
+  const art = Math.min(300, width * 0.5, height * 0.4);
 
   return (
     <Pressable accessibilityLabel="seyo 시작하기" onPress={go} style={{ flex: 1, backgroundColor: C.white, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }}>
-      <Star size={star} fill={C.star} style={{ position: 'absolute', left: width / 2 - star / 2, top: height / 2 - star / 2 + star * 0.054 }} />
-      <Animated.View style={{ alignItems: 'center', gap: 14, opacity: fade }}>
-        <Wordmark height={76} />
-        <T w={500} s={17} c={C.sub}>Say it, seyo..</T>
+      <Animated.View style={{ alignItems: 'center', opacity: fade }}>
+        <LoadingMark size={art} />
       </Animated.View>
-      <View />
+      <Animated.View style={{ position: 'absolute', left: 0, right: 0, bottom: Math.max(28, height * 0.045), alignItems: 'center', opacity: fade }}>
+        <T s={12.5} c={C.muted} ls={0.02}>
+          © {new Date().getFullYear()} sayitseyo
+        </T>
+      </Animated.View>
     </Pressable>
   );
 }

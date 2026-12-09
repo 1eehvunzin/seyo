@@ -6,20 +6,25 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { Platform } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { ConsentSheet } from '@/components/Sheets';
+import { SignupSheet } from '@/components/SignupSheet';
 import { StoreProvider, useStore } from '@/store';
 
-/** 만 14세 이상 + 약관 동의: once per account, on whatever screen the first login lands on. */
+/** 만 14세 이상 + 약관 동의, then @아이디·닉네임: once per account, on whatever screen the first login lands on. */
 function ConsentGate() {
   const { loggedIn, me, agree, logout } = useStore();
   return (
-    <ConsentSheet
-      visible={loggedIn && !!me && !me.agreed}
-      onAgree={agree}
-      onDecline={() => {
-        logout();
-        router.replace('/start');
-      }}
-    />
+    <>
+      <ConsentSheet
+        visible={loggedIn && !!me && !me.agreed}
+        onAgree={agree}
+        onDecline={() => {
+          logout();
+          router.replace('/start');
+        }}
+      />
+      {/* then, once: @아이디 + 닉네임 (회원가입 마무리) */}
+      <SignupSheet key={me?.id} visible={loggedIn && !!me && me.agreed && !me.handle} />
+    </>
   );
 }
 
@@ -54,11 +59,18 @@ export default function RootLayout() {
         <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: '#FFFFFF' }, animation: 'fade' }}>
           <Stack.Screen name="index" options={{ animation: 'none' }} />
           <Stack.Screen name="start" options={{ gestureEnabled: false }} />
+          <Stack.Screen name="make" />
           <Stack.Screen name="making" options={{ gestureEnabled: false }} />
           <Stack.Screen name="demo" options={{ gestureEnabled: false }} />
           <Stack.Screen name="home" options={{ gestureEnabled: false, animation: 'fade' }} />
-          <Stack.Screen name="page/[id]" options={{ animation: 'slide_from_right' }} />
+          {/* a tool opens like an iPad app: zooms up from the home screen, shrinks back on 홈 */}
+          <Stack.Screen name="page/[id]" options={{ animation: 'fade', animationDuration: 180 }} />
           <Stack.Screen name="generate" options={{ animation: 'slide_from_bottom' }} />
+          <Stack.Screen name="import" options={{ animation: 'slide_from_bottom' }} />
+          <Stack.Screen name="market" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="order" options={{ animation: 'slide_from_bottom' }} />
+          <Stack.Screen name="get/[id]" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="ranking" options={{ animation: 'slide_from_right' }} />
         </Stack>
         <ConsentGate />
       </StoreProvider>

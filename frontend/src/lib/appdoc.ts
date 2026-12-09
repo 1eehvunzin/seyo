@@ -16,6 +16,13 @@ export type AppMsg =
   | { seyo: 'pinch'; scale?: number; step?: number; end?: boolean };
 
 const CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:";
+/**
+ * 가져온 도구 (<!--seyo:import--> at the top): tools made with Claude/ChatGPT often load a library or
+ * a font from a CDN, so those hosts are allowed for scripts, styles and fonts. Nothing may be sent
+ * out (no connect-src), so what the user writes stays in the page.
+ */
+const CDN = 'https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com https://cdn.tailwindcss.com';
+const CSP_IMPORT = `default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' ${CDN}; style-src 'unsafe-inline' ${CDN} https://fonts.googleapis.com; img-src data: blob:; font-src data: ${CDN} https://fonts.gstatic.com; media-src data: blob:`;
 
 /**
  * Photos, all on the device (nothing leaves the page): an image is shrunk on a canvas to a JPEG
@@ -150,6 +157,15 @@ window.seyo=seyo;
 window.alert=window.confirm=window.prompt=function(){};
 var ls={getItem:function(k){var m=seyo.state.__ls||{};return k in m?m[k]:null;},setItem:function(k,v){var m=Object.assign({},seyo.state.__ls||{});m[k]=String(v);seyo.save(Object.assign({},seyo.state,{__ls:m}));},removeItem:function(k){var m=Object.assign({},seyo.state.__ls||{});delete m[k];seyo.save(Object.assign({},seyo.state,{__ls:m}));},clear:function(){seyo.save(Object.assign({},seyo.state,{__ls:{}}));}};
 try{Object.defineProperty(window,'localStorage',{value:ls,configurable:true});}catch(e){}
+var ss={},sess={getItem:function(k){return k in ss?ss[k]:null;},setItem:function(k,v){ss[k]=String(v);},removeItem:function(k){delete ss[k];},clear:function(){ss={};},key:function(i){return Object.keys(ss)[i]||null;}};
+try{Object.defineProperty(sess,'length',{get:function(){return Object.keys(ss).length;}});Object.defineProperty(window,'sessionStorage',{value:sess,configurable:true});}catch(e){}
+try{Object.defineProperty(ls,'length',{get:function(){return Object.keys(seyo.state.__ls||{}).length;}});ls.key=function(i){return Object.keys(seyo.state.__ls||{})[i]||null;};}catch(e){}
+function sk(k,sh){return (sh?'shared:':'')+String(k);}
+var store={get:function(k,sh){var v=ls.getItem(sk(k,sh));return Promise.resolve(v===null?null:{key:k,value:v,shared:!!sh});},
+set:function(k,v,sh){ls.setItem(sk(k,sh),typeof v==='string'?v:JSON.stringify(v));return Promise.resolve({key:k,value:v,shared:!!sh});},
+delete:function(k,sh){ls.removeItem(sk(k,sh));return Promise.resolve({key:k,deleted:true,shared:!!sh});},
+list:function(p,sh){var pre=sh?'shared:':'';var ks=Object.keys(seyo.state.__ls||{}).filter(function(x){return sh?x.indexOf(pre)===0:x.indexOf('shared:')!==0;}).map(function(x){return x.slice(pre.length);}).filter(function(x){return !p||x.indexOf(p)===0;});return Promise.resolve({keys:ks,prefix:p,shared:!!sh});}};
+try{Object.defineProperty(window,'storage',{value:store,configurable:true,writable:true});}catch(e){window.storage=store;}
 window.addEventListener('error',function(e){post({seyo:'error',message:String(e.message||'error'),line:e.lineno||0});});
 window.addEventListener('unhandledrejection',function(e){post({seyo:'error',message:String(e.reason&&e.reason.message||e.reason||'error')});});
 ${PINCH}
@@ -166,7 +182,9 @@ export function htmlSoFar(text: string): string {
 /** `sheetWidth`: an A4 sheet, laid out at that fixed width (a WebView scales it to fit its frame) */
 export function buildDoc(html: string, state: Record<string, unknown>, sheetWidth?: number): string {
   const viewport = sheetWidth ? `width=${sheetWidth},user-scalable=no` : 'width=device-width,initial-scale=1,maximum-scale=1';
-  const head = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${CSP}"><meta name="viewport" content="${viewport}"><style id="seyo-kit">${APP_KIT}</style>${bridge(state)}`;
+  // a 가져온 도구 keeps its own look: no seyo kit styles, and the CDN-friendly CSP
+  const imported = html.trimStart().startsWith('<!--seyo:import-->');
+  const head = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${imported ? CSP_IMPORT : CSP}"><meta name="viewport" content="${viewport}">${imported ? '' : `<style id="seyo-kit">${APP_KIT}</style>`}${bridge(state)}`;
   const m = html.match(/<head[^>]*>/i);
   if (m && m.index !== undefined) return html.slice(0, m.index + m[0].length) + head + html.slice(m.index + m[0].length);
   const h = html.match(/<html[^>]*>/i);

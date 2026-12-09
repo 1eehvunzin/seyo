@@ -72,6 +72,20 @@ def send(now: datetime | None = None, force: bool = False) -> int:
     return len(messages)
 
 
+def push_to(db: Session, user_id: str, title: str, body: str, data: dict | None = None) -> None:
+    """One notification to someone's devices right away (주문 제작 progress). Never raises."""
+    tokens = [d.token for d in db.query(Device).filter_by(user_id=user_id)]
+    if not tokens:
+        return
+    s = get_settings()
+    headers = {"Authorization": f"Bearer {s.expo_access_token}"} if s.expo_access_token else {}
+    try:
+        with httpx.Client(timeout=10) as client:
+            client.post(EXPO_PUSH_URL, json=[{"to": t, "title": title, "body": body, "sound": "default", "data": data or {}} for t in tokens], headers=headers)
+    except Exception:  # noqa: BLE001 — a missed push must not fail the status change
+        log.exception("push failed")
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     print(f"sent {send()} reminders")

@@ -1,6 +1,9 @@
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import get_settings
@@ -25,6 +28,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(router)
+
+log = logging.getLogger("seyo")
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid(request: Request, exc: RequestValidationError):
+    # which field and why (no values: they can be page content)
+    log.warning("422 %s %s: %s", request.method, request.url.path, [(e.get("loc"), e.get("type")) for e in exc.errors()])
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.get("/health", include_in_schema=False)

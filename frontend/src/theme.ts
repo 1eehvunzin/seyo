@@ -41,11 +41,22 @@ export const C = {
   doneSoft: '#C9DED4',
   /** brand star: baby blue with an ink outline (landing hero) */
   star: '#CFE2F6',
+  /** Figma 정체성: the gray of the seyo.. logo next to the dotted "Say it," (Dim Gray) */
+  brandGray: '#626265',
+  /** iOS grouped background */
+  canvas: '#F2F2F7',
+  /** iOS system blue: 받기 / 열기, links (iOS core) */
+  point: '#007AFF',
+  /** iOS 받기 pill fill */
+  pill: '#EEEEF3',
   error: '#C2416B',
 };
 
 /** landing cover: baby blue → baby pink */
 export const BRAND_GRADIENT = ['#E3EEFA', '#FBE6EE'] as const;
+
+/** floating white card on the canvas: soft, wide shadow (iOS-like) */
+export const FLOAT = { backgroundColor: '#FFFFFF', borderRadius: 26, shadowColor: '#1D1D3A', shadowOpacity: 0.08, shadowRadius: 28, shadowOffset: { width: 0, height: 14 }, elevation: 6 } as const;
 
 /** radii from the landing: big panels 32, cards 20, inputs 14, pills full */
 export const R = { lg: 32, md: 20, sm: 14 } as const;

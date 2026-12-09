@@ -33,6 +33,13 @@ class User(Base):
     paywall_seen: Mapped[bool] = mapped_column(default=False)
     # 만 14세 이상 + 약관 동의, asked once per account right after the first login
     agreed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # 프로필: a face (one emoji or letter), its color, and a one-line 소개 (shown on the 마켓)
+    face: Mapped[str | None] = mapped_column(String, nullable=True)
+    face_bg: Mapped[str | None] = mapped_column(String, nullable=True)
+    bio: Mapped[str | None] = mapped_column(String, nullable=True)
+    # @아이디: unique, like an Instagram handle (the nickname `name` may repeat); and a profile photo
+    handle: Mapped[str | None] = mapped_column(String, nullable=True, unique=True, index=True)
+    photo: Mapped[str | None] = mapped_column(String, nullable=True)  # small JPEG data URL
 
     def is_plus(self) -> bool:
         if not self.plus_until:
@@ -117,3 +124,60 @@ class Device(Base):
     token: Mapped[str] = mapped_column(String, primary_key=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Feedback(Base):
+    """후기: what people say about 실험실 features (말로 고치기). Anyone can send; account if logged in."""
+
+    __tablename__ = "feedback"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("fb"))
+    user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    topic: Mapped[str] = mapped_column(String, default="edit")
+    text: Mapped[str] = mapped_column(String)
+    context: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Follow(Base):
+    """팔로우: follow a maker to see their tools. One-way, no messages (seyo has no DMs)."""
+
+    __tablename__ = "follows"
+    __table_args__ = (UniqueConstraint("follower_id", "maker_id"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("fl"))
+    follower_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    maker_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Rating(Base):
+    """별점 for a 마켓 tool (1–5, stars only, no text). One per person: account, or device before login."""
+
+    __tablename__ = "ratings"
+    __table_args__ = (UniqueConstraint("page_id", "rater"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("rt"))
+    page_id: Mapped[str] = mapped_column(ForeignKey("pages.id", ondelete="CASCADE"), index=True)
+    rater: Mapped[str] = mapped_column(String)  # "u:<user id>" or "d:<device id>"
+    stars: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Comment(Base):
+    """피그마식 버블 댓글: a pin at (x, y) on a shared page (fractions of its width/height) and a
+    thread under it (`parent_id`). Only people on the page see them."""
+
+    __tablename__ = "comments"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("cm"))
+    page_id: Mapped[str] = mapped_column(ForeignKey("pages.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    parent_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    x: Mapped[float] = mapped_column(default=0.0)
+    y: Mapped[float] = mapped_column(default=0.0)
+    text: Mapped[str] = mapped_column(String)
+    resolved: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+    user: Mapped["User"] = relationship()

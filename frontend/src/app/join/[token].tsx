@@ -1,8 +1,9 @@
+import { DotStar } from '@/components/BrandLockup';
 import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import { View } from 'react-native';
 import { LoginSheet } from '@/components/Sheets';
-import { BrandBg, PrimaryButton, Screen, Star, T } from '@/components/ui';
+import { BrandBg, PrimaryButton, Screen, T } from '@/components/ui';
 import { useStore } from '@/store';
 import { C } from '@/theme';
 
@@ -38,7 +39,7 @@ export default function Join() {
     <Screen bg={C.white}>
       <BrandBg />
       <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 24, padding: 32 }}>
-        <Star size={72} fill={C.star} outline={0.4} />
+        <DotStar size={96} />
         {loggedIn ? (
           <>
             <T w={600} s={28} ls={-0.03} center>

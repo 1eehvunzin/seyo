@@ -77,6 +77,127 @@ const showTerms = (path: '/terms' | '/privacy') => {
 
 /* ───────── 07 · 로그인 모달 ───────── */
 
+/**
+ * Apple · 카카오 · (로그인 없이 쓰기), stacked. Used by the 로그인 모달 and by the first screen.
+ */
+/**
+ * 로컬 목업 로그인: only in a dev build served from localhost on web, where Apple/Kakao can't send
+ * people back. A production build (__DEV__ false) or any real host always uses the real sign-in, and
+ * the server's /auth/dev is off in production too (it refuses to start with DEV_LOGIN on).
+ */
+const MOCK_LOGIN =
+  __DEV__ && Platform.OS === 'web' && typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname);
+
+export function LoginButtons({ onLogin, onSkip, skipNote = true }: { onLogin: (p: 'apple' | 'kakao') => void; onSkip?: () => void; skipNote?: boolean }) {
+  const { draft, pendingInvite } = useStore();
+  const web = Platform.OS === 'web';
+  const [failed, setFailed] = useState<string | null>(null);
+  // 만 14세 이상 + 약관 동의 is asked once per account right after the first login (ConsentSheet)
+  // web: out to Kakao / Apple and back to /auth/kakao, /auth/apple (the draft comes along)
+  // iPad: the native Kakao SDK (KakaoTalk or Kakao account), then the server checks the token
+  const mock = (p: 'apple' | 'kakao') =>
+    api
+      .loginDev(`local-${p}`, p === 'apple' ? '애플 테스트' : '카카오 테스트')
+      .then(() => onLogin(p))
+      .catch(() => setFailed('로컬 테스트 로그인을 하지 못했어요. 백엔드가 켜져 있는지 봐 주세요'));
+  const kakao = async () => {
+    if (MOCK_LOGIN) return mock('kakao');
+    if (web) return startKakaoWeb(draft, pendingInvite);
+    setFailed(null);
+    try {
+      await api.loginKakao(await kakaoNativeToken());
+      onLogin('kakao');
+    } catch (e) {
+      if (isKakaoCancel(e)) return;
+      console.warn('kakao login failed', e);
+      // dev builds show why (SDK missing from the build, KOE error from Kakao, or the server refusing the token)
+      const why = __DEV__ ? ` (${String((e as { message?: string })?.message ?? e).slice(0, 120)})` : '';
+      setFailed(`카카오 로그인을 하지 못했어요. 다시 해 주세요${why}`);
+    }
+  };
+  const apple = () => (MOCK_LOGIN ? mock('apple') : startAppleWeb(draft, pendingInvite));
+  // iPad: the system Apple sheet, then the server checks the identity token
+  const appleNative = async () => {
+    setFailed(null);
+    try {
+      const cred = await AppleAuthentication.signInAsync({ requestedScopes: [AppleAuthentication.AppleAuthenticationScope.FULL_NAME] });
+      if (!cred.identityToken) throw new Error('no token');
+      // Apple sends the name only the first time
+      const name = [cred.fullName?.familyName, cred.fullName?.givenName].filter(Boolean).join('') || undefined;
+      await api.loginApple(cred.identityToken, name);
+      onLogin('apple');
+    } catch (e) {
+      if ((e as { code?: string }).code !== 'ERR_REQUEST_CANCELED') setFailed('Apple 로그인을 하지 못했어요. 다시 해 주세요');
+    }
+  };
+  return (
+    <View style={{ gap: 10 }}>
+      {web ? (
+        <Btn onPress={apple} style={{ height: 54, borderRadius: 14, backgroundColor: '#000000', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+          <BrandIcon brand="apple" />
+          <T w={500} s={16} c={C.white}>
+            Apple로 계속하기
+          </T>
+        </Btn>
+      ) : (
+        // App Store review asks for Apple's own button on iOS
+        <AppleAuthentication.AppleAuthenticationButton
+          buttonType={AppleAuthentication.AppleAuthenticationButtonType.CONTINUE}
+          buttonStyle={AppleAuthentication.AppleAuthenticationButtonStyle.BLACK}
+          cornerRadius={14}
+          style={{ height: 54, width: '100%' }}
+          onPress={appleNative}
+        />
+      )}
+      {failed && (
+        <T s={13} c={C.error} center>
+          {failed}
+        </T>
+      )}
+      {MOCK_LOGIN && (
+        <T s={11.5} c={C.muted} center>
+          로컬 테스트 · 실제 Apple/카카오 대신 테스트 계정으로 들어가요
+        </T>
+      )}
+      <Btn onPress={kakao} style={{ height: 54, borderRadius: 14, backgroundColor: C.kakao, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+        <BrandIcon brand="kakao" />
+        <T w={500} s={16} c="#191919">
+          카카오로 계속하기
+        </T>
+      </Btn>
+      {onSkip && (
+        <Btn onPress={onSkip} style={{ height: 54, borderRadius: 14, borderWidth: 1, borderColor: C.line, backgroundColor: C.white, alignItems: 'center', justifyContent: 'center' }}>
+          <T w={500} s={16}>
+            로그인 없이 바로 시작
+          </T>
+        </Btn>
+      )}
+      {onSkip && skipNote && (
+        <T s={12} c={C.muted} center>
+          이 기기에만 저장되고, 다른 사람과 공유할 수 없어요
+        </T>
+      )}
+    </View>
+  );
+}
+
+/** 이용약관 · 개인정보 처리방침 note under the login buttons */
+export function TermsNote() {
+  return (
+    <T s={12} c={C.muted} lh={1.5} center>
+      처음 시작할 때 만 14세 이상인지와{' '}
+      <T s={12} c={C.sub} style={{ textDecorationLine: 'underline' }} onPress={() => showTerms('/terms')} accessibilityRole="link">
+        이용약관
+      </T>
+      ·
+      <T s={12} c={C.sub} style={{ textDecorationLine: 'underline' }} onPress={() => showTerms('/privacy')} accessibilityRole="link">
+        개인정보 처리방침
+      </T>{' '}
+      동의를 한 번 여쭤봐요
+    </T>
+  );
+}
+
 export function LoginSheet({
   visible,
   onDismiss,
@@ -93,37 +214,7 @@ export function LoginSheet({
   title?: string;
   sub?: string;
 }) {
-  const { draft, pendingInvite } = useStore();
-  const web = Platform.OS === 'web';
-  const [failed, setFailed] = useState<string | null>(null);
-  // 만 14세 이상 + 약관 동의 is asked once per account right after the first login (ConsentSheet)
-  // web: out to Kakao / Apple and back to /auth/kakao, /auth/apple (the draft comes along)
-  // iPad: the native Kakao SDK (KakaoTalk or Kakao account), then the server checks the token
-  const kakao = async () => {
-    if (web) return startKakaoWeb(draft, pendingInvite);
-    setFailed(null);
-    try {
-      await api.loginKakao(await kakaoNativeToken());
-      onLogin('kakao');
-    } catch (e) {
-      if (!isKakaoCancel(e)) setFailed('카카오 로그인을 하지 못했어요. 다시 해 주세요');
-    }
-  };
-  const apple = () => startAppleWeb(draft, pendingInvite);
-  // iPad: the system Apple sheet, then the server checks the identity token
-  const appleNative = async () => {
-    setFailed(null);
-    try {
-      const cred = await AppleAuthentication.signInAsync({ requestedScopes: [AppleAuthentication.AppleAuthenticationScope.FULL_NAME] });
-      if (!cred.identityToken) throw new Error('no token');
-      // Apple sends the name only the first time
-      const name = [cred.fullName?.familyName, cred.fullName?.givenName].filter(Boolean).join('') || undefined;
-      await api.loginApple(cred.identityToken, name);
-      onLogin('apple');
-    } catch (e) {
-      if ((e as { code?: string }).code !== 'ERR_REQUEST_CANCELED') setFailed('Apple 로그인을 하지 못했어요. 다시 해 주세요');
-    }
-  };
+  const { draft } = useStore();
   return (
     <Sheet visible={visible} onDismiss={onDismiss} width={460} label="로그인">
       <View style={{ paddingTop: 44, paddingHorizontal: 40, paddingBottom: 32, gap: 32 }}>
@@ -135,59 +226,8 @@ export function LoginSheet({
             {sub ?? (draft ? '로그인하면 방금 만든 페이지가 그대로 남아요.' : '로그인하면 내 페이지를 이어서 쓸 수 있어요.')}
           </T>
         </View>
-        <View style={{ gap: 10 }}>
-          {web ? (
-            <Btn onPress={apple} style={{ height: 54, borderRadius: 14, backgroundColor: '#000000', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-              <BrandIcon brand="apple" />
-              <T w={500} s={16} c={C.white}>
-                Apple로 계속하기
-              </T>
-            </Btn>
-          ) : (
-            // App Store review asks for Apple's own button on iOS
-            <AppleAuthentication.AppleAuthenticationButton
-              buttonType={AppleAuthentication.AppleAuthenticationButtonType.CONTINUE}
-              buttonStyle={AppleAuthentication.AppleAuthenticationButtonStyle.BLACK}
-              cornerRadius={14}
-              style={{ height: 54, width: '100%' }}
-              onPress={appleNative}
-            />
-          )}
-          {failed && (
-            <T s={13} c={C.error} center>
-              {failed}
-            </T>
-          )}
-          <Btn onPress={kakao} style={{ height: 54, borderRadius: 14, backgroundColor: C.kakao, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-            <BrandIcon brand="kakao" />
-            <T w={500} s={16} c="#191919">
-              카카오로 계속하기
-            </T>
-          </Btn>
-        </View>
-        {onSkip && (
-          <View style={{ gap: 8, marginTop: -16 }}>
-            <Btn onPress={onSkip} style={{ height: 54, borderRadius: 14, borderWidth: 1, borderColor: C.line, backgroundColor: C.white, alignItems: 'center', justifyContent: 'center' }}>
-              <T w={500} s={16}>
-                로그인 없이 쓰기
-              </T>
-            </Btn>
-            <T s={12} c={C.muted} center>
-              이 기기에만 저장되고, 다른 사람과 공유할 수 없어요
-            </T>
-          </View>
-        )}
-        <T s={12} c={C.muted} lh={1.5} center>
-          처음 시작할 때 만 14세 이상인지와{' '}
-          <T s={12} c={C.sub} style={{ textDecorationLine: 'underline' }} onPress={() => showTerms('/terms')} accessibilityRole="link">
-            이용약관
-          </T>
-          ·
-          <T s={12} c={C.sub} style={{ textDecorationLine: 'underline' }} onPress={() => showTerms('/privacy')} accessibilityRole="link">
-            개인정보 처리방침
-          </T>{' '}
-          동의를 한 번 여쭤봐요
-        </T>
+        <LoginButtons onLogin={onLogin} onSkip={onSkip} />
+        <TermsNote />
       </View>
     </Sheet>
   );
@@ -397,6 +437,11 @@ export function ShareSheet({
   inviteUrl,
   onKick,
   onResetLink,
+  copyUrl,
+  published,
+  approved,
+  copies,
+  onPublish,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -405,6 +450,14 @@ export function ShareSheet({
   inviteUrl: string;
   onKick: (id: string) => void;
   onResetLink: () => void;
+  /** a code app: 담기 링크 (others get their own blank copy, not this page) */
+  copyUrl?: string;
+  /** on the seyo 마켓 (the 담기 링크 works only then) */
+  published?: boolean;
+  /** passed 마켓 심사 (published but not approved = 심사 중) */
+  approved?: boolean;
+  copies?: number;
+  onPublish?: (on: boolean) => void;
 }) {
   const [reset, setReset] = useState(false);
   const close = () => {
@@ -437,6 +490,48 @@ export function ShareSheet({
             </T>
           </Btn>
         </View>
+
+        {copyUrl && (
+          <View style={{ gap: 10, padding: 18, borderRadius: 20, backgroundColor: C.fill }}>
+            <View style={{ gap: 4 }}>
+              <T w={600} s={16}>
+                seyo 마켓
+              </T>
+              <T s={13} lh={1.5} c={C.sub}>
+                {published && !approved
+                  ? '심사 중이에요. seyo가 확인한 뒤 마켓에 올라가요 (보통 1~2일).'
+                  : published
+                    ? `마켓에 올라가 있어요${copies ? ` · ${copies}명이 받았어요` : ''}. 받아 간 사람은 내용 없이 도구만 가져가요.`
+                    : '올리면 seyo 심사를 거쳐 마켓에 올라가요. 심사 때는 내가 적은 내용도 함께 봐요. 마켓에는 도구만 올라가서 누구나 받아 쓸 수 있어요.'}
+              </T>
+            </View>
+            {published ? (
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <Btn
+                  onPress={() => Share.share({ message: `seyo에서 이 도구를 담아 써 보세요
+${copyUrl}`, url: copyUrl }).catch(() => {})}
+                  style={{ flex: 1, height: 46, borderRadius: 14, backgroundColor: C.white, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}
+                >
+                  <Icon name="share" size={16} stroke={1.8} />
+                  <T w={500} s={14}>
+                    링크 보내기
+                  </T>
+                </Btn>
+                <Btn onPress={() => onPublish?.(false)} style={{ height: 46, paddingHorizontal: 16, borderRadius: 14, justifyContent: 'center' }}>
+                  <T s={14} c={C.sub}>
+                    {approved ? '내리기' : '요청 취소'}
+                  </T>
+                </Btn>
+              </View>
+            ) : (
+              <Btn onPress={() => onPublish?.(true)} style={{ height: 46, borderRadius: 14, backgroundColor: C.ink, alignItems: 'center', justifyContent: 'center' }}>
+                <T w={500} s={14} c={C.white}>
+                  마켓 심사 요청하기
+                </T>
+              </Btn>
+            )}
+          </View>
+        )}
 
         <View>
           <T s={13} c={C.muted} style={{ paddingBottom: 8 }}>
@@ -489,7 +584,7 @@ function PersonRow({ p, label, right }: { p: Person; label: string; right: React
 
 /* ───────── account menu (avatar on Home) ───────── */
 
-export function AccountSheet({ visible, onClose, plus, onPlus, onLogout, name, onRename, accountId }: { visible: boolean; onClose: () => void; plus: boolean; onPlus: () => void; onLogout: () => void; name?: string; onRename?: () => void; /** shown small at the bottom (support, test accounts) */ accountId?: string }) {
+export function AccountSheet({ visible, onClose, onLogout, name, onRename, accountId }: { visible: boolean; onClose: () => void; onLogout: () => void; name?: string; onRename?: () => void; /** shown small at the bottom (support, test accounts) */ accountId?: string }) {
   return (
     <Sheet visible={visible} onDismiss={onClose} width={380} label="내 계정">
       <View style={{ padding: 28, gap: 8 }}>
@@ -498,18 +593,10 @@ export function AccountSheet({ visible, onClose, plus, onPlus, onLogout, name, o
         </T>
         {onRename && (
           <Btn onPress={onRename} style={{ height: 52, borderRadius: 16, backgroundColor: C.fill, paddingHorizontal: 18, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-            <T s={15}>{name || '이름 정하기'}</T>
+            <T s={15}>{name || '프로필 정하기'}</T>
             <T s={13} c={C.muted}>
-              이름 바꾸기
+              프로필 편집
             </T>
-          </Btn>
-        )}
-        <T s={14} c={C.muted} style={{ marginBottom: 12 }}>
-          {plus ? 'seyo plus 이용 중' : '무료로 쓰는 중'}
-        </T>
-        {!plus && (
-          <Btn onPress={onPlus} style={{ height: 52, borderRadius: 16, backgroundColor: C.fill, paddingHorizontal: 18, justifyContent: 'center' }}>
-            <T s={15}>seyo plus 알아보기</T>
           </Btn>
         )}
         <Btn onPress={() => confirmAction('로그아웃할까요?', '다시 로그인하면 페이지가 그대로 있어요.', '로그아웃', onLogout)} style={{ height: 52, borderRadius: 16, backgroundColor: C.fill, paddingHorizontal: 18, justifyContent: 'center' }}>
@@ -525,7 +612,7 @@ export function AccountSheet({ visible, onClose, plus, onPlus, onLogout, name, o
                 .catch(() => notice('삭제하지 못했어요', '잠시 뒤 다시 해 주세요.'));
             })
           }
-          style={{ height: 44, paddingHorizontal: 18, justifyContent: 'center', marginTop: 8 }}
+          style={{ height: 44, paddingHorizontal: 18, justifyContent: 'center', alignItems: 'center', alignSelf: 'center', marginTop: 8 }}
         >
           <T s={13.5} c={C.muted} style={{ textDecorationLine: 'underline' }}>
             계정 삭제
